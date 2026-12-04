@@ -158,14 +158,28 @@ class AnthropicProvider(Provider):
                       if isinstance(item, dict) and isinstance(item.get("id"), str))
 
 
+def _parse_tool_input(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {"_raw": raw}
+
+
 def to_messages_payload(request: ChatRequest) -> dict:
     """Translate text and complete tool exchanges to Anthropic Messages."""
     system_parts, messages = [], []
     for msg in request.messages:
         role = msg.get("role")
         content = msg.get("content") or ""
-        if role == "system":
-            system_parts.append(content if isinstance(content, str) else _blocks_to_text(content))
+        if role in ("system", "developer"):
+            text = content if isinstance(content, str) else _blocks_to_text(content)
+            if text:
+                system_parts.append(text)
             continue
         blocks = []
         if role == "tool":
@@ -175,11 +189,18 @@ def to_messages_payload(request: ChatRequest) -> dict:
             if isinstance(content, str) and content:
                 blocks.append({"type": "text", "text": content})
             elif isinstance(content, list):
-                blocks.extend(content)
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        if item.get("text"):
+                            blocks.append({"type": "text", "text": item["text"]})
+                    else:
+                        blocks.append(item)
             for call in msg.get("tool_calls") or []:
                 function = call["function"]
                 blocks.append({"type": "tool_use", "id": call["id"], "name": function["name"],
-                               "input": json.loads(function.get("arguments") or "{}")})
+                               "input": _parse_tool_input(function.get("arguments"))})
+        if not blocks:
+            continue
         mapped_role = "assistant" if role == "assistant" else "user"
         if messages and messages[-1]["role"] == mapped_role:
             previous = messages[-1]["content"]
@@ -206,6 +227,10 @@ def to_messages_payload(request: ChatRequest) -> dict:
             body["tool_choice"] = {"type": {"required": "any"}.get(choice, choice)}
         elif isinstance(choice, dict):
             body["tool_choice"] = {"type": "tool", "name": choice["function"]["name"]}
+    if request.effort:
+        from ..models import _anthropic_supports_effort, normalize_effort
+        if _anthropic_supports_effort(request.model):
+            body["output_config"] = {"effort": normalize_effort(request.effort)}
     return body
 
 
@@ -247,6 +272,9 @@ class AnthropicTransport(ChatTransport):
                 yield from _non_stream_chunks(data)
                 return
             usage, reason = {}, "stop"
+            # Map Anthropic content-block indices to 0-based OpenAI tool-call indices.
+            tool_indices: dict[int, int] = {}
+            tool_has_args: set[int] = set()
             for event, raw in iter_sse_lines(resp):
                 try:
                     data = json.loads(raw)
@@ -255,23 +283,44 @@ class AnthropicTransport(ChatTransport):
                 if event == "error":
                     raise AuthFlowError("Anthropic reported a streaming error")
                 if event == "message_start":
-                    usage["prompt_tokens"] = (data.get("message", {}).get("usage") or {}).get("input_tokens", 0)
+                    raw_usage = (data.get("message", {}).get("usage") or {})
+                    usage["prompt_tokens"] = (
+                        int(raw_usage.get("input_tokens") or 0)
+                        + int(raw_usage.get("cache_read_input_tokens") or 0)
+                        + int(raw_usage.get("cache_creation_input_tokens") or 0)
+                    )
                 elif event == "content_block_start":
                     block = data.get("content_block") or {}
                     if block.get("type") == "tool_use":
+                        block_idx = data["index"]
+                        tool_idx = len(tool_indices)
+                        tool_indices[block_idx] = tool_idx
                         yield ChatChunk(kind="tool_call", tool_call={
-                            "index": data["index"], "id": block["id"], "type": "function",
+                            "index": tool_idx, "id": block["id"], "type": "function",
                             "function": {"name": block["name"], "arguments": ""}})
                 elif event == "content_block_delta":
                     delta = data.get("delta") or {}
                     if delta.get("type") == "text_delta":
                         yield ChatChunk(kind="delta", text=delta.get("text", ""))
                     elif delta.get("type") == "input_json_delta":
-                        yield ChatChunk(kind="tool_call", tool_call={"index": data["index"],
-                            "function": {"arguments": delta.get("partial_json", "")}})
+                        block_idx = data["index"]
+                        tool_idx = tool_indices.get(block_idx)
+                        if tool_idx is not None:
+                            partial = delta.get("partial_json", "")
+                            if partial:
+                                tool_has_args.add(block_idx)
+                            yield ChatChunk(kind="tool_call", tool_call={
+                                "index": tool_idx,
+                                "function": {"arguments": partial}})
+                elif event == "content_block_stop":
+                    block_idx = data.get("index")
+                    if block_idx in tool_indices and block_idx not in tool_has_args:
+                        yield ChatChunk(kind="tool_call", tool_call={
+                            "index": tool_indices[block_idx],
+                            "function": {"arguments": "{}"}})
                 elif event == "message_delta":
                     reason = _finish_reason((data.get("delta") or {}).get("stop_reason"))
-                    usage["completion_tokens"] = (data.get("usage") or {}).get("output_tokens", 0)
+                    usage["completion_tokens"] = int((data.get("usage") or {}).get("output_tokens") or 0)
             if usage:
                 usage["total_tokens"] = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
                 yield ChatChunk(kind="usage", usage=usage)
@@ -279,16 +328,21 @@ class AnthropicTransport(ChatTransport):
 
 
 def _non_stream_chunks(data: dict) -> Iterator[ChatChunk]:
-    for index, block in enumerate(data.get("content") or []):
+    tool_index = 0
+    for block in data.get("content") or []:
         if block.get("type") == "text":
             yield ChatChunk(kind="delta", text=block.get("text", ""))
         elif block.get("type") == "tool_use":
-            yield ChatChunk(kind="tool_call", tool_call={"index": index, "id": block["id"],
+            yield ChatChunk(kind="tool_call", tool_call={"index": tool_index, "id": block["id"],
                 "type": "function", "function": {"name": block["name"],
                 "arguments": json.dumps(block.get("input") or {})}})
+            tool_index += 1
     usage = data.get("usage") or {}
     if usage:
-        prompt, completion = int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)
+        prompt = (int(usage.get("input_tokens") or 0)
+                  + int(usage.get("cache_read_input_tokens") or 0)
+                  + int(usage.get("cache_creation_input_tokens") or 0))
+        completion = int(usage.get("output_tokens") or 0)
         yield ChatChunk(kind="usage", usage={"prompt_tokens": prompt, "completion_tokens": completion,
                                              "total_tokens": prompt + completion})
     yield ChatChunk(kind="finish", finish_reason=_finish_reason(data.get("stop_reason")))

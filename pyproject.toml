@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-router"
-version = "0.1.0"
+version = "0.2.0"
 description = "Subscription-only difficulty-based model router (no API keys)"
 requires-python = ">=3.11"
-dependencies = ["pyyaml>=6"]
+dependencies = ["pyyaml>=6", "textual>=0.89"]
 
 [project.scripts]
 monti = "model_router.cli:main"

@@ -37,6 +37,7 @@ class ChatRequest:
     max_tokens: int | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
+    effort: str | None = None
 
 
 class ChatTransport(ABC):

@@ -1,6 +1,6 @@
 # Provider transport status
 
-Auth (login/refresh) is shipped for all eight providers. Chat transports are
+Auth (login/refresh) is shipped for all nine providers. Chat transports are
 only implemented where the wire format is proven — never invented. A tier
 whose transport is missing fails closed with a clear error naming the
 provider.
@@ -17,7 +17,8 @@ provider.
 | `windsurf` | Browser loopback OAuth at windsurf.com → `register.windsurf.com` RegisterUser → long-lived account key; per-RPC `user_jwt` minted via GetUserJwt (opencode-windsurf-auth port) | Connect-streaming `POST {server.codeium.com}/exa.api_server_pb.ApiServerService/GetChatMessage` (gzip protobuf frames); wire helpers in `src/model_router/proto_wire.py`. Model catalog via GetCascadeModelConfigs. |
 | `cursor` | PKCE browser + poll (opencodex port) | NOT PORTED — re-evaluated 2026-10-06: a **working, verified** reverse-engineered client exists (`eisbaw/cursor_api_demo`, Python, chat + streaming + checksum cipher confirmed against Cursor 2.6.22) but it carries **no license**, so its code cannot be ported. Independent blockers remain: `api2.cursor.sh` is HTTP/2-only (this router is stdlib-only; no HTTP/2 client) and requests require the obfuscated `x-cursor-checksum` cipher plus IDE machine IDs. A port would need a licensed reference or a clean-room HTTP/2 + checksum implementation; auth stays working, chat fails closed. Revisit if Cursor ships a model-level chat RPC on their official `sdk.v1` bridge. |
 
-Default `config.yaml` points `fast` at `kimi` and `strong` at `anthropic`
-so both tiers work end to end today with flat-rate subscriptions. Use
-`monti models` to list each logged-in provider's live catalog, and pin any
-model per tier via `config.yaml`, `--model`, or `/model`.
+`config.yaml` organizes candidates into four ordered tier pools (`everyday`,
+`moderate`, `high`, `very_high`) plus a free-first `classifier` pool across
+flat-rate subscriptions. Run `monti setup` to build pools from your connected
+accounts, `monti models --all` to inspect every logged-in provider's live
+catalog, and `monti doctor --probe` to verify auth and chat health end to end.

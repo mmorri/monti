@@ -117,21 +117,114 @@ def test_copilot_verify_url_rejects_junk():
 
 # -- store -------------------------------------------------------------------
 def test_store_roundtrip_mode_0600(tmp_path: Path):
-    store = TokenStore(tmp_path)
-    creds = Credentials(access="a", refresh="r", expires=1, account_id="u")
-    path = store.save("cursor", creds)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert store.load("cursor") == creds
-    assert store.providers() == ["cursor"]
-    assert store.clear("cursor") is True
-    assert store.load("cursor") is None
+    from model_router.catalog import save_cache
+    from model_router.providers.kimi import DEVICE_ID_FILENAME, _device_id
+
+    root = tmp_path / "store"
+    root.mkdir(mode=0o755)
+    os.chmod(root, 0o755)
+    old_umask = os.umask(0o000)
+    try:
+        store = TokenStore(root)
+        creds = Credentials(access="a", refresh="r", expires=1, account_id="u")
+        path = store.save("cursor", creds)
+        assert stat.S_IMODE(os.stat(root).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(root / "cursor").st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        assert store.load("cursor") == creds
+        assert store.providers() == ["cursor"]
+        assert store.clear("cursor") is True
+        assert store.load("cursor") is None
+
+        cat_path = save_cache({"providers": {"kimi": ["k3"]}}, store=store)
+        assert stat.S_IMODE(os.stat(cat_path).st_mode) == 0o600
+
+        _device_id(root)
+        assert stat.S_IMODE(os.stat(root / DEVICE_ID_FILENAME).st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+def test_jsonl_log_hardened_permissions(tmp_path: Path):
+    from model_router.log import JsonlLog
+
+    old_umask = os.umask(0o000)
+    try:
+        log_dir = tmp_path / "logs"
+        log_path = log_dir / "requests.jsonl"
+        log = JsonlLog(log_path)
+        log.append({"ok": True})
+        assert stat.S_IMODE(os.stat(log_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(log_path).st_mode) == 0o600
+        # Pre-existing loose file is tightened back to 0600 on append.
+        os.chmod(log_path, 0o644)
+        log.append({"ok": True})
+        assert stat.S_IMODE(os.stat(log_path).st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
+def test_config_rejects_secret_keys_without_false_positives(tmp_path: Path):
+    base = (
+        "tiers:\n"
+        "  everyday: [{provider: kimi, model: m}]\n"
+        "  moderate: [{provider: kimi, model: m}]\n"
+        "  high: [{provider: kimi, model: m}]\n"
+        "  very_high: [{provider: kimi, model: m}]\n"
+    )
+    for forbidden in (
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret_key",
+        "client_secret",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "plan_key",
+        "plan-key",
+        "bearer_token",
+        "password",
+    ):
+        bad = tmp_path / f"bad-{forbidden}.yaml"
+        bad.write_text(
+            base + f"providers:\n  zai:\n    {forbidden}: secret-value\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="forbidden field"):
+            RouterConfig.load(bad)
+
+    # Legitimate config with 'token'/'password' inside escalation signal strings succeeds.
+    valid = tmp_path / "valid.yaml"
+    valid.write_text(
+        base
+        + "policy:\n"
+        + "  escalation:\n"
+        + "    signals:\n"
+        + "      - \"token expired, try a different approach\"\n"
+        + "      - \"password reset flow still broken\"\n"
+        + "providers:\n"
+        + "  kimi:\n"
+        + "    domain: kimi.com\n",
+        encoding="utf-8",
+    )
+    loaded = RouterConfig.load(valid)
+    assert loaded.provider_options == {"kimi": {"domain": "kimi.com"}}
 
 
 # -- classifier ----------------------------------------------------------------
+# Long, keyword-free text so the flash path is exercised (short turns skip it).
+_AMBIGUOUS = ("Please think carefully about the following situation and advise. "
+              + ("context note " * 40))
+
+
 def test_spec_routing_examples():
     assert heuristic_classify("user: Fix this typo in README.md") == "trivial"
     assert heuristic_classify(
         "user: Design a plugin architecture for a multi-tenant billing system") == "hard"
+    assert heuristic_classify("are you red?") == "easy"
+    assert heuristic_classify("are you ready?") == "easy"
+    assert heuristic_classify("hello") == "easy"
 
 
 def test_parse_verdict():
@@ -151,7 +244,26 @@ def test_classifier_falls_back_and_logs():
 
 def test_classifier_uses_model():
     clf = Classifier(model_fn=lambda _t: "hard", log_fn=lambda _r: None)
-    assert clf.classify("anything").verdict == "hard"
+    assert clf.classify(_AMBIGUOUS).verdict == "hard"
+
+
+def test_classifier_logs_meta_from_meta_fn():
+    records = []
+    clf = Classifier(model_fn=lambda _t: "trivial", log_fn=records.append,
+                     meta_fn=lambda: {"wallet": "zai/glm-5.3-flash", "raw": "trivial"})
+    result = clf.classify(_AMBIGUOUS)
+    assert result.source == "model"
+    assert records[0]["wallet"] == "zai/glm-5.3-flash"
+    assert records[0]["raw"] == "trivial"
+
+
+def test_short_turns_skip_model_flash():
+    seen = []
+    clf = Classifier(model_fn=lambda text: seen.append(text) or "hard",
+                     log_fn=lambda _r: None)
+    result = clf.classify("are you red?")
+    assert seen == []
+    assert (result.verdict, result.source) == ("easy", "heuristic")
 
 
 # -- routing -------------------------------------------------------------------
@@ -171,7 +283,32 @@ def test_auto_routes_by_verdict():
     route, _ = router.route([{"role": "user", "content": "design architecture"}], "router-auto")
     assert route.tier == "very_high"
     route, _ = router.route([{"role": "user", "content": "debug this failing test"}], "router-auto")
-    assert route.tier == "high"
+    assert route.tier == "moderate"
+
+
+def test_chitchat_routes_everyday_ignoring_system_prompt():
+    from model_router.router import latest_user_text
+
+    system = ("You are Monti, a terminal coding assistant. Use tools to inspect "
+              "files, edit code, and run checks. " * 20)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "are you red?"},
+    ]
+    assert latest_user_text(messages) == "are you red?"
+    assert "Monti" not in latest_user_text(messages)
+
+    seen = []
+    router = Router(RouterConfig(), Classifier(
+        model_fn=lambda text: seen.append(text) or "hard",
+        log_fn=lambda _r: None))
+    route, verdict = router.route(messages, "router-auto")
+    # Short chitchat is heuristic-only — flash model is never called.
+    assert seen == []
+    assert (verdict.verdict, route.tier) == ("easy", "everyday")
+
+    route, verdict = _router().route(messages, "router-auto")
+    assert (verdict.verdict, route.tier) == ("easy", "everyday")
 
 
 def test_header_and_model_overrides():
@@ -189,22 +326,45 @@ def test_header_and_model_overrides():
 
 def test_pool_prefers_first_available_wallet():
     cfg = RouterConfig()
-    cfg.tiers["high"] = [Tier("kimi", "k3"), Tier("muse", "muse-spark-1.3")]
+    cfg.tiers["moderate"] = [Tier("kimi", "kimi-for-coding"), Tier("muse", "muse-spark-1.3")]
     router = Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None))
-    # No filter: first wallet serves.
+    # medium keywords → moderate; first wallet serves.
     route, _ = router.route([{"role": "user", "content": "debug this bug"}], "router-auto")
-    assert (route.tier, route.candidate_index) == ("high", 0)
+    assert (route.tier, route.candidate_index) == ("moderate", 0)
     assert route.candidate.provider == "kimi"
     # Only the second wallet is available: route picks it, not the first.
     route, _ = router.route([{"role": "user", "content": "debug this bug"}],
                             "router-auto", available=lambda p: p == "muse")
-    assert route.tier == "high"
+    assert route.tier == "moderate"
     assert route.candidate_index == 1
     # Nothing available anywhere: fail closed with a login hint.
     from model_router.errors import NoSubscriptionAuth
     with pytest.raises(NoSubscriptionAuth):
         router.route([{"role": "user", "content": "debug this bug"}],
                      "router-auto", available=lambda _p: False)
+
+
+def test_manual_wallet_rotate_is_global_across_tiers():
+    cfg = RouterConfig()
+    cfg.tiers["everyday"] = [Tier("zai", "glm-5.3-flash")]
+    cfg.tiers["moderate"] = [Tier("kimi", "kimi-for-coding")]
+    cfg.tiers["high"] = [Tier("muse", "muse-spark-1.3")]
+    cfg.tiers["very_high"] = [Tier("anthropic", "claude-opus-5-5")]
+    ready = {"zai", "kimi", "muse", "anthropic"}
+    router = Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None))
+    subs = router.ready_subscriptions(available=lambda p: p in ready)
+    assert subs == ["zai", "kimi", "muse", "anthropic"]
+    provider, pos, total = router.current_subscription(available=lambda p: p in ready)
+    assert (provider, pos, total) == ("zai", 1, 4)
+    provider, pos, total = router.rotate_subscription(
+        available=lambda p: p in ready, steps=1)
+    assert (provider, pos, total) == ("kimi", 2, 4)
+    # Everyday has no kimi: pool order unchanged. Moderate prefers kimi.
+    assert [c.provider for c in router.effective_pool("everyday")] == ["zai"]
+    assert router.effective_pool("moderate")[0].provider == "kimi"
+    route, _ = router.route([{"role": "user", "content": "debug this bug"}],
+                            "router-moderate", available=lambda p: p in ready)
+    assert route.candidate.provider == "kimi"
 
 
 def test_ladder_walks_same_tier_then_up():
@@ -233,10 +393,10 @@ def test_weak_first_escalate_on_tool_errors():
     router = Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None))
     route, _ = router.route(_tool_error(3), "router-auto",
                             header_mode="weak-first-escalate", session="s1")
-    # "do it" is easy -> moderate; escalation climbs exactly one rung.
-    assert route.tier == "high" and route.escalated
+    # "do it" is easy → everyday; escalation climbs exactly one rung.
+    assert route.tier == "moderate" and route.escalated
     # The session stays escalated: a trivial task still climbs one rung
-    # (everyday -> moderate) instead of serving the bottom tier.
+    # (everyday → moderate) instead of serving the bottom tier.
     route, _ = router.route([{"role": "user", "content": "fix typo"}], "router-auto",
                             header_mode="weak-first-escalate", session="s1")
     assert route.tier == "moderate" and route.escalated
@@ -400,10 +560,18 @@ def test_no_api_key_reads_in_source():
     allowed_fragments = ("create_api_key", "exchange_user_api_key", "_reject_api_keys",
                          "api_key\", \"apikey", "forbidden field", "API keys",
                          "minted subscription key", "OAuth-issued")
+    # Non-secret env: TUI color gate, permissions config dir, sandbox passthrough.
+    allowed_env = (
+        "NO_COLOR", "MODEL_ROUTER_CONFIG_DIR",
+        "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR",
+        "PYTHONPATH", "VIRTUAL_ENV",
+    )
     hits = []
     for path in root.rglob("*.py"):
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
             if "os.environ" in line or "getenv" in line or "API_KEY" in line:
+                if any(token in line for token in allowed_env):
+                    continue
                 hits.append(f"{path.name}:{lineno}: {line.strip()}")
             elif ("api_key" in line or "apikey" in line or "api-key" in line.lower()):
                 if not any(frag in line for frag in allowed_fragments):
@@ -558,11 +726,14 @@ def test_same_tier_wallet_rotation_on_503(tmp_path: Path):
 
 
 def test_climb_to_next_rung_when_tier_is_down(tmp_path: Path):
-    # Whole everyday pool 503s; moderate serves via its surviving wallet
-    # (the shared kimi stub is flaky in every tier, so windsurf answers).
+    # Whole everyday pool 503s; moderate serves via its first surviving wallet.
     app = _app(tmp_path)
-    for provider_id in {c.provider for c in app.config.tiers["everyday"]}:
+    down = {c.provider for c in app.config.tiers["everyday"]}
+    for provider_id in down:
         _flaky_provider(app, provider_id)
+    expected = next(
+        c.provider for c in app.config.tiers["moderate"]
+        if c.provider not in down)
     status, _headers, raw = _post(app, {
         "model": "router-auto",
         "messages": [{"role": "user", "content": "fix typo"}],
@@ -572,7 +743,7 @@ def test_climb_to_next_rung_when_tier_is_down(tmp_path: Path):
     assert '"content":"hello"' in raw.decode().replace(" ", "")
     record = json.loads((tmp_path / "logs" / "requests.jsonl").read_text().strip())
     assert record["tier"] == "moderate"
-    assert record["provider"] == app.config.tiers["moderate"][1].provider
+    assert record["provider"] == expected
     assert {a["tier"] for a in record["attempts"]} == {"everyday", "moderate"}
 
 
@@ -864,7 +1035,7 @@ def test_setup_builds_pools_from_logins_and_catalogs():
     assert [e["provider"] for e in config["tiers"]["very_high"]] == ["anthropic",
                                                                      "anthropic", "muse"]
     assert [e["model"] for e in config["classifier"]] == [
-        "muse-spark-1.3-contributor", "glm-5.3-flash", "kimi-for-coding-highspeed"]
+        "glm-5.3-flash", "muse-spark-1.3-contributor", "kimi-for-coding-highspeed"]
     assert config["policy"]["require_all_tiers"] is True
     # Round-trips through RouterConfig.load.
     written = tmp_yaml(config)
@@ -879,9 +1050,11 @@ def test_setup_builds_pools_from_logins_and_catalogs():
     catalogs2 = {"kimi": ["kimi-for-coding"], "windsurf": ["gpt-5-5-medium"],
                  "openai": None}
     config2, notes2 = build_config_dict(logged_in2, catalogs2)
+    # Windsurf effort UIDs collapse to family ids in pools; openai trusts table.
     assert config2["tiers"]["moderate"] == [
         {"provider": "kimi", "model": "kimi-for-coding"},
-        {"provider": "windsurf", "model": "gpt-5-5-medium"}]
+        {"provider": "windsurf", "model": "gpt-5-5"},
+        {"provider": "openai", "model": "gpt-6.1-sol"}]
     assert any("kimi-for-coding-highspeed" in n for n in notes2)
     # Empty tiers force relaxed startup.
     assert config2["policy"]["require_all_tiers"] is False
@@ -1240,3 +1413,196 @@ def test_proxy_preserves_tool_calls(tmp_path: Path):
     status, _, raw = _post(app, {**body, "stream": True})
     assert status == 200
     assert b'"tool_calls"' in raw and b'"c1"' in raw
+
+
+def test_setup_partial_config_roundtrips_and_steps_up():
+    from model_router.onboarding import build_config_dict
+
+    config, notes = build_config_dict({"openai", "copilot"},
+                                      {"openai": None, "copilot": ["m1", "m2"]})
+    # everyday has no openai/copilot knowledge hits for this catalog pair.
+    assert config["tiers"]["everyday"] == []
+    # openai (no listing) trusts the knowledge table; copilot catalog families merge in.
+    assert any(e["provider"] == "openai" for e in config["tiers"]["moderate"])
+    assert {"provider": "copilot", "model": "m1"} in config["tiers"]["moderate"]
+    assert {"provider": "copilot", "model": "m2"} in config["tiers"]["moderate"]
+    assert config["policy"]["require_all_tiers"] is False
+    assert any("require_all_tiers" in n for n in notes)
+
+    loaded = RouterConfig.load(tmp_yaml(config))
+    assert loaded.tiers["everyday"] == []
+    assert loaded.require_all_tiers is False
+
+    # Trivial request on empty everyday steps up/down to a servable openai wallet.
+    router = Router(loaded, Classifier(model_fn=None, log_fn=lambda _r: None))
+    route, _ = router.route([{"role": "user", "content": "fix typo"}],
+                            "router-auto", available=lambda p: p == "openai")
+    assert route.candidate.provider == "openai"
+
+
+def test_config_validation_bounds(tmp_path: Path):
+    base = ("tiers:\n  everyday: [{provider: kimi, model: m}]\n"
+            "  moderate: [{provider: kimi, model: m}]\n"
+            "  high: [{provider: kimi, model: m}]\n"
+            "  very_high: [{provider: kimi, model: m}]\n")
+    for extra in (
+        "policy:\n  cooldown_seconds: -5\n",
+        "policy:\n  escalation:\n    tool_error_threshold: 0\n",
+        "port: 70000\n",
+        "classifier:\n  - {provider: muse}\n",
+    ):
+        cfg_file = tmp_path / "bad.yaml"
+        cfg_file.write_text(base + extra)
+        with pytest.raises(ValueError):
+            RouterConfig.load(cfg_file)
+
+
+def test_stream_errors_before_output_return_http_error_status(tmp_path: Path):
+    app = _app(tmp_path)
+    status, headers, raw = _post(app, {
+        "model": "router-auto",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }, headers={"X-Router-Mode": "bogus"})
+    assert status == 400
+    assert headers.get("content-type") == "application/json"
+    assert b"bad_request" in raw
+
+    for provider_id in list(app.gateway._providers):
+        _flaky_provider(app, provider_id, status=401)
+        app.gateway._providers[provider_id].refresh = (
+            lambda creds, p=provider_id: (_ for _ in ()).throw(ReloginRequired(p)))
+    status, headers, raw = _post(app, {
+        "model": "router-auto",
+        "messages": [{"role": "user", "content": "fix typo"}],
+        "stream": True,
+    })
+    assert status == 401
+    assert headers.get("content-type") == "application/json"
+    assert b"relogin_required" in raw
+
+
+def test_stream_include_usage_and_router_headers(tmp_path: Path):
+    app = _app(tmp_path)
+    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    for provider in app.gateway._providers.values():
+        provider.open_chat = lambda creds, req: StubTransport("ok", usage=usage)
+
+    status, headers, _raw = _post(app, {
+        "model": "router-auto",
+        "messages": [{"role": "user", "content": "fix typo"}],
+    })
+    assert status == 200
+    assert headers.get("x-router-tier") == "everyday"
+    assert headers.get("x-router-verdict") == "trivial"
+    assert headers.get("x-router-provider") == app.config.tiers["everyday"][0].provider
+
+    status, headers, raw = _post(app, {
+        "model": "router-auto",
+        "messages": [{"role": "user", "content": "fix typo"}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    })
+    assert status == 200
+    assert headers.get("x-router-tier") == "everyday"
+    events = [json.loads(line[6:]) for line in raw.decode().splitlines()
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    usage_events = [e for e in events if e.get("usage")]
+    assert len(usage_events) == 1
+    assert usage_events[0]["choices"] == []
+    assert usage_events[0]["usage"] == usage
+
+
+def test_health_and_single_model_endpoints(tmp_path: Path):
+    app = _app(tmp_path)
+    status, _headers, raw = _get(app, "/health")
+    assert status == 200
+    data = json.loads(raw)
+    assert data["status"] == "ok" and "everyday" in data["tiers"]
+
+    status, _headers, raw = _get(app, "/v1/models/router-auto")
+    assert status == 200
+    assert json.loads(raw)["id"] == "router-auto"
+
+    status, _headers, _raw = _get(app, "/v1/models/does-not-exist")
+    assert status == 404
+
+
+def test_classifier_429_cools_wallet_and_rotates(tmp_path: Path):
+    app = _app(tmp_path)
+    app.classifier.model_fn = app._classifier_model_fn
+    first, second = app.config.classifier[0].provider, app.config.classifier[1].provider
+    _flaky_provider(app, first, status=429)
+    app.gateway._providers[second].open_chat = lambda creds, req: StubTransport("hard")
+    result = app.classifier.classify(_AMBIGUOUS)
+    assert (result.verdict, result.source) == ("hard", "model")
+    assert app.gateway.cooling(first)
+    assert not app.gateway.cooling(second)
+
+
+def test_classifier_wallet_timeout_falls_through(tmp_path: Path, monkeypatch):
+    import model_router.proxy as proxy_mod
+
+    class SlowTransport(ChatTransport):
+        def run(self):
+            import time
+            from model_router.providers.base import ChatChunk
+            time.sleep(5)
+            yield ChatChunk(kind="delta", text="medium")
+            yield ChatChunk(kind="finish", finish_reason="stop")
+
+    monkeypatch.setattr(proxy_mod, "CLASSIFIER_WALLET_TIMEOUT_S", 0.2)
+    app = _app(tmp_path)
+    app.classifier.model_fn = app._classifier_model_fn
+    first = app.config.classifier[0].provider
+    second = app.config.classifier[1].provider
+    app.gateway._providers[first].open_chat = lambda creds, req: SlowTransport()
+    app.gateway._providers[second].open_chat = lambda creds, req: StubTransport("trivial")
+    # Skip remaining wallets so second is the success path.
+    for extra in app.config.classifier[2:]:
+        app.gateway.mark_cooldown(extra.provider, seconds=60)
+    for backup in app.config.tiers.get("everyday", []):
+        if backup.provider not in (first, second):
+            app.gateway.mark_cooldown(backup.provider, seconds=60)
+
+    result = app.classifier.classify(_AMBIGUOUS)
+    assert (result.verdict, result.source) == ("trivial", "model")
+    assert app._classifier_meta.get("wallet", "").startswith(f"{second}/")
+
+
+def test_developer_role_in_responses_and_windsurf():
+    from model_router.providers.responses import to_responses_payload
+    from model_router.providers import windsurf as ws
+
+    req = ChatRequest(model="gpt-6-sol", messages=[
+        {"role": "developer", "content": "be concise"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "reading", "tool_calls": [
+            {"id": "c1", "function": {"name": "read_file", "arguments": '{"path":"a"}'}}]},
+    ])
+    payload = to_responses_payload(req)
+    assert payload["instructions"] == "be concise"
+    assert [i["type"] for i in payload["input"]] == ["message", "message", "function_call"]
+
+    collapsed = ws.collapse_system_into_user([
+        {"role": "developer", "content": "dev rules"},
+        {"role": "user", "content": "hello"},
+    ])
+    assert len(collapsed) == 1
+    assert collapsed[0]["content"] == "<system>\ndev rules\n</system>\nhello"
+
+
+def test_windsurf_401_invalidates_cached_jwt(monkeypatch):
+    from model_router.providers import windsurf as ws
+
+    key = ("acct-401", ws.DEFAULT_API_HOST)
+    ws._jwt_cache[key] = ("eyJstale.jwt.tok", 9_999_999_999)
+
+    def fail_401(req, timeout=0.0):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_401)
+    with pytest.raises(HttpStatusError) as exc_info:
+        list(ws.WindsurfTransport("acct-401", ChatRequest(model="m", messages=[])).run())
+    assert exc_info.value.status == 401
+    assert key not in ws._jwt_cache

@@ -33,7 +33,7 @@ def to_responses_payload(request: ChatRequest) -> dict:
         role = msg.get("role")
         content = msg.get("content")
         text = content if isinstance(content, str) else _blocks_to_text(content)
-        if role == "system":
+        if role in ("system", "developer"):
             if text:
                 instructions.append(text)
             continue
@@ -43,14 +43,14 @@ def to_responses_payload(request: ChatRequest) -> dict:
                           "output": text or ""})
             continue
         if role == "assistant":
+            if text:
+                items.append({"type": "message", "role": "assistant",
+                              "content": [{"type": "output_text", "text": text}]})
             for call in msg.get("tool_calls") or []:
                 function = call["function"]
                 items.append({"type": "function_call", "call_id": call.get("id", ""),
                               "name": function.get("name", ""),
                               "arguments": function.get("arguments") or "{}"})
-            if text:
-                items.append({"type": "message", "role": "assistant",
-                              "content": [{"type": "output_text", "text": text}]})
         else:
             items.append({"type": "message", "role": "user",
                           "content": [{"type": "input_text", "text": text or ""}]})
@@ -77,6 +77,10 @@ def to_responses_payload(request: ChatRequest) -> dict:
         payload["temperature"] = request.temperature
     if request.max_tokens is not None:
         payload["max_output_tokens"] = request.max_tokens
+    if request.effort:
+        from ..models import _openai_supports_effort, openai_reasoning_effort
+        if _openai_supports_effort(request.model):
+            payload["reasoning"] = {"effort": openai_reasoning_effort(request.effort)}
     return payload
 
 

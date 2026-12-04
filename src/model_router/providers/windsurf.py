@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import platform
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -71,6 +72,7 @@ REQUEST_TYPE_CASCADE = 5
 # Module-level caches keyed by (account_key, host): the ~24-min user_jwt and
 # the per-conversation session/cascade ids (reused so the cloud's prompt
 # cache actually hits across turns).
+_cache_lock = threading.Lock()
 _jwt_cache: dict[tuple[str, str], tuple[str, int]] = {}
 _session_cache: dict[tuple[str, str], dict[str, str]] = {}
 
@@ -137,9 +139,10 @@ def build_metadata(account_key: str, session_id: str, request_id: int,
 def mint_user_jwt(account_key: str, host: str) -> str:
     """GetUserJwt: unary proto RPC returning the ~24-min per-RPC token."""
     cache_key = (account_key, host)
-    cached = _jwt_cache.get(cache_key)
-    if cached and cached[1] > time.time() + 60:
-        return cached[0]
+    with _cache_lock:
+        cached = _jwt_cache.get(cache_key)
+        if cached and cached[1] > time.time() + 60:
+            return cached[0]
     body = encode_message(1, build_metadata(
         account_key, str(uuid_mod.uuid4()), now_ms(), str(uuid_mod.uuid4())))
     try:
@@ -155,8 +158,14 @@ def mint_user_jwt(account_key: str, host: str) -> str:
     payload = decode_jwt_payload(jwt_token) or {}
     expires = payload.get("exp")
     expires_at = expires if isinstance(expires, (int, float)) else time.time() + 600
-    _jwt_cache[cache_key] = (jwt_token, expires_at)
+    with _cache_lock:
+        _jwt_cache[cache_key] = (jwt_token, expires_at)
     return jwt_token
+
+
+def invalidate_user_jwt(account_key: str, host: str) -> None:
+    with _cache_lock:
+        _jwt_cache.pop((account_key, host), None)
 
 
 def _text_of(content) -> str:
@@ -174,7 +183,7 @@ def collapse_system_into_user(messages: list[dict]) -> list[dict]:
     pending: list[str] = []
     for msg in messages:
         role = msg.get("role")
-        if role == "system":
+        if role in ("system", "developer"):
             text = _text_of(msg.get("content"))
             if text:
                 pending.append(text)
@@ -335,9 +344,10 @@ class WindsurfTransport(ChatTransport):
 
     def run(self) -> Iterator[ChatChunk]:
         user_jwt = mint_user_jwt(self.account_key, self.api_host)
-        session = _session_cache.setdefault((self.account_key, self.api_host), {
-            "session_id": str(uuid_mod.uuid4()),
-            "cascade_id": str(uuid_mod.uuid4())})
+        with _cache_lock:
+            session = _session_cache.setdefault((self.account_key, self.api_host), {
+                "session_id": str(uuid_mod.uuid4()),
+                "cascade_id": str(uuid_mod.uuid4())})
         body = frame_connect(build_chat_request(
             self.account_key, user_jwt, self.request.model,
             self.request.messages, self.request.tools,
@@ -353,6 +363,8 @@ class WindsurfTransport(ChatTransport):
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                invalidate_user_jwt(self.account_key, self.api_host)
             raise HttpStatusError("POST", url, exc.code) from None
 
         call_index: list[str] = []  # announced call ids, in order

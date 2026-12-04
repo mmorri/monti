@@ -108,6 +108,8 @@ class MuseProvider(Provider):
                 if exc.status in (400, 428):
                     continue  # authorization_pending / slow_down style
                 raise AuthFlowError(f"Muse token poll failed (HTTP {exc.status})") from None
+            except OSError:
+                continue
             if payload.get("error") in ("authorization_pending", "slow_down"):
                 if payload.get("error") == "slow_down":
                     poll_s += 5.0

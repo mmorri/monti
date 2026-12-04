@@ -47,27 +47,32 @@ class Gateway:
     def __init__(self, config: RouterConfig, store: TokenStore | None = None):
         self.config = config
         self.store = store or TokenStore()
+        self._meta_lock = threading.Lock()
         self._providers: dict[str, Provider] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._cooldowns: dict[str, float] = {}  # provider -> epoch when back in rotation
 
     def _lock_for(self, provider_id: str) -> threading.Lock:
-        return self._locks.setdefault(provider_id, threading.Lock())
+        with self._meta_lock:
+            return self._locks.setdefault(provider_id, threading.Lock())
 
     def cooling(self, provider_id: str) -> bool:
         """True while a quota-drained provider stays out of rotation."""
-        return self._cooldowns.get(provider_id, 0) > time.time()
+        with self._meta_lock:
+            return self._cooldowns.get(provider_id, 0) > time.time()
 
     def mark_cooldown(self, provider_id: str,
                       seconds: float | None = None) -> None:
-        self._cooldowns[provider_id] = (
-            time.time() + (self.config.cooldown_seconds if seconds is None else seconds))
+        with self._meta_lock:
+            self._cooldowns[provider_id] = (
+                time.time() + (self.config.cooldown_seconds if seconds is None else seconds))
 
     def provider_for(self, provider_id: str) -> Provider:
-        if provider_id not in self._providers:
-            options = dict(self.config.provider_options.get(provider_id, {}))
-            self._providers[provider_id] = create_provider(provider_id, **options)
-        return self._providers[provider_id]
+        with self._meta_lock:
+            if provider_id not in self._providers:
+                options = dict(self.config.provider_options.get(provider_id, {}))
+                self._providers[provider_id] = create_provider(provider_id, **options)
+            return self._providers[provider_id]
 
     def credentials(self, provider_id: str) -> Credentials:
         # Serialized per provider: concurrent 401s must not double-refresh a

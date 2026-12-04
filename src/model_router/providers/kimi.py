@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import platform
+import tempfile
 import time
 import uuid as uuid_mod
 from pathlib import Path
@@ -61,8 +62,36 @@ def _device_id(config_dir: Path) -> str:
     except FileNotFoundError:
         pass
     device_id = uuid_mod.uuid4().hex
-    config_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(device_id + "\n")
+    config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(dir=str(config_dir), prefix=".kimi-device-",
+                               suffix=".tmp")
+    closed = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            closed = True
+            handle.write(device_id + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -141,9 +170,6 @@ class KimiProvider(Provider):
             return hosts_for(stored)[1]
         return self.gateway_base_url
 
-    def _headers(self) -> dict[str, str]:
-        return common_headers(self.config_dir)
-
     def login(self, **kwargs) -> Credentials:
         try:
             resp = post_form(
@@ -175,6 +201,9 @@ class KimiProvider(Provider):
                 if exc.status in (400, 428):
                     continue  # authorization_pending / slow_down style
                 raise AuthFlowError(f"Kimi token poll failed (HTTP {exc.status})") from None
+            except OSError:
+                # Transient network / TLS resets during the long poll.
+                continue
             if payload.get("error") in ("authorization_pending", "slow_down"):
                 if payload.get("error") == "slow_down":
                     poll_s += 5.0

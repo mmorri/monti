@@ -1,148 +1,1251 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Monti - Difficulty-Based Model Router for Coding Agents</title>
-    <meta name="description" content="Monti routes coding-agent requests to the right model based on task difficulty, using only the subscriptions you already pay for. No API keys.">
-    <link rel="stylesheet" href="style.css">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono&display=swap" rel="stylesheet">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monti — Subscription-Only Model Router &amp; Terminal Coding Agent</title>
+  <meta name="description" content="Monti is a difficulty-based model router and interactive terminal coding agent powered exclusively by the subscriptions you already pay for. No API keys. Fail closed.">
+  <meta name="color-scheme" content="dark">
+  <style>
+    :root {
+      --bg: #12151a;
+      --bg-surface: #181c22;
+      --bg-panel: #14171c;
+      --bg-code: #0f1216;
+      --border: #2c3138;
+      --border-strong: #3c434d;
+      --text: #e6e8eb;
+      --text-secondary: #a6afb9;
+      --text-muted: #7a8490;
+      --accent: #5ec4b0;
+      --accent-dim: #3d9e8c;
+      --accent-bg: rgba(94, 196, 176, 0.10);
+      --accent-border: rgba(94, 196, 176, 0.30);
+      --blue: #6b8cae;
+      --danger: #d46a6a;
+      --danger-bg: rgba(212, 106, 106, 0.10);
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --radius: 10px;
+      --radius-sm: 6px;
+      --max-w: 1040px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background:
+        radial-gradient(900px 420px at 50% -120px, rgba(94, 196, 176, 0.08), transparent 70%),
+        var(--bg);
+      min-height: 100vh;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 3px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Top bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(18, 21, 26, 0.88);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 56px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 650;
+      font-size: 1rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px rgba(94, 196, 176, 0.55);
+      flex-shrink: 0;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      color: var(--text-secondary);
+      font-size: 0.875rem;
+      font-weight: 500;
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .nav-links .nav-gh {
+      color: var(--text);
+      padding: 5px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+    }
+
+    .nav-links .nav-gh:hover {
+      border-color: var(--accent-dim);
+      color: var(--accent);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 56px 0 40px;
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      gap: 36px;
+      align-items: center;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--accent);
+      background: var(--accent-bg);
+      border: 1px solid var(--accent-border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+
+    .hero h1 {
+      font-size: clamp(2rem, 3.8vw, 2.85rem);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      font-weight: 700;
+      margin-bottom: 16px;
+      color: #f2f4f7;
+    }
+
+    .hero h1 span {
+      color: var(--accent);
+    }
+
+    .hero-lead {
+      font-size: 1.03rem;
+      color: var(--text-secondary);
+      margin-bottom: 24px;
+      max-width: 52ch;
+    }
+
+    .hero-lead strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .install-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px 10px 14px;
+      margin-bottom: 18px;
+      overflow-x: auto;
+    }
+
+    .install-bar code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--text);
+      font-size: 0.84rem;
+      white-space: nowrap;
+    }
+
+    .install-bar .prompt {
+      color: var(--accent);
+      user-select: none;
+      margin-right: 8px;
+    }
+
+    .hero-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 9px 16px;
+      border-radius: var(--radius-sm);
+      font-size: 0.9rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #0e1317;
+    }
+
+    .btn-primary:hover {
+      background: #71d2bf;
+    }
+
+    .btn-secondary {
+      background: var(--bg-surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--accent-dim);
+      color: var(--accent);
+    }
+
+    .hero-meta {
+      margin-top: 14px;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+    }
+
+    /* Authentic TUI Preview */
+    .tui-window {
+      background: #1a1d21;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      line-height: 1.48;
+    }
+
+    .tui-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      background: #12151a;
+      border-bottom: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.72rem;
+    }
+
+    .tui-dots {
+      display: flex;
+      gap: 6px;
+    }
+
+    .tui-dots span {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #30363f;
+    }
+
+    .tui-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 156px;
+      min-height: 312px;
+    }
+
+    .tui-main {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .tui-blocks {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tui-block {
+      padding: 6px 9px;
+      border-left: 3px solid var(--border-strong);
+      border-radius: 0 4px 4px 0;
+      word-break: break-word;
+    }
+
+    .tui-block-label {
+      display: block;
+      font-size: 0.68rem;
+      text-transform: lowercase;
+      opacity: 0.78;
+      margin-bottom: 2px;
+    }
+
+    .tui-user {
+      background: #232a32;
+      border-left-color: var(--accent);
+      color: #f0f3f6;
+    }
+
+    .tui-tool {
+      background: #16191e;
+      border-left-color: var(--text-muted);
+      color: #9aa3ad;
+    }
+
+    .tui-tool strong {
+      color: #c5cbd3;
+      font-weight: 600;
+    }
+
+    .tui-assistant {
+      background: #1a1d21;
+      border-left-color: var(--blue);
+      color: var(--text);
+    }
+
+    .tui-composer {
+      border: 1px solid var(--accent-dim);
+      background: #12151a;
+      color: var(--text-muted);
+      padding: 6px 9px;
+      border-radius: 4px;
+      font-size: 0.74rem;
+    }
+
+    .tui-rail {
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .rail-title {
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 0.82rem;
+    }
+
+    .rail-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .rail-label {
+      color: var(--text-muted);
+      font-weight: 700;
+      font-size: 0.68rem;
+    }
+
+    .rail-val {
+      color: #c5cbd3;
+      font-size: 0.74rem;
+    }
+
+    .rail-val-model {
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .rail-active {
+      color: var(--text);
+    }
+
+    .rail-active::before {
+      content: "● ";
+      color: var(--accent);
+    }
+
+    .rail-idle {
+      color: var(--text-muted);
+    }
+
+    .rail-idle::before {
+      content: "○ ";
+    }
+
+    .tui-footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 12px;
+      background: #12151a;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.68rem;
+      flex-wrap: wrap;
+    }
+
+    /* Sections */
+    main {
+      padding-bottom: 48px;
+    }
+
+    section {
+      padding: 40px 0;
+      border-top: 1px solid var(--border);
+      scroll-margin-top: 64px;
+    }
+
+    .section-head {
+      margin-bottom: 22px;
+    }
+
+    .section-head h2 {
+      font-size: 1.45rem;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: #f2f4f7;
+      margin-bottom: 6px;
+    }
+
+    .section-head p {
+      color: var(--text-secondary);
+      font-size: 0.95rem;
+      max-width: 68ch;
+    }
+
+    /* Feature cards */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      transition: border-color 0.15s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .card-tag {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+
+    .card h3 {
+      font-size: 1rem;
+      font-weight: 600;
+      color: #f0f3f6;
+      margin-bottom: 6px;
+    }
+
+    .card p {
+      font-size: 0.89rem;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    /* Code blocks */
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      padding: 0.1em 0.4em;
+      border-radius: 4px;
+      color: #d7efe9;
+    }
+
+    .code-wrap {
+      position: relative;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      margin: 12px 0;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 12px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    .code-wrap pre {
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.83rem;
+      line-height: 1.6;
+      color: var(--text);
+    }
+
+    .code-wrap pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    .code-comment {
+      color: var(--text-muted);
+    }
+
+    .copy-btn {
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 9px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent-dim);
+      color: var(--accent);
+    }
+
+    /* Two-column utility */
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-surface);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.89rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    th {
+      background: var(--bg-panel);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+    }
+
+    td {
+      color: var(--text-secondary);
+    }
+
+    td strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.73rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      color: var(--accent);
+      background: var(--accent-bg);
+      border-color: var(--accent-border);
+    }
+
+    .badge-muted {
+      color: var(--text-muted);
+      background: rgba(122, 132, 144, 0.12);
+      border-color: var(--border);
+    }
+
+    /* Slash commands strip */
+    .cmd-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .cmd-item {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-size: 0.86rem;
+      color: var(--text-secondary);
+    }
+
+    .cmd-item code {
+      color: var(--accent);
+      margin-right: 6px;
+    }
+
+    /* Lists & callouts */
+    .check-list {
+      list-style: none;
+      display: grid;
+      gap: 12px;
+    }
+
+    .check-list li {
+      position: relative;
+      padding: 14px 16px 14px 38px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      font-size: 0.91rem;
+      color: var(--text-secondary);
+    }
+
+    .check-list li::before {
+      content: "✓";
+      position: absolute;
+      left: 15px;
+      top: 14px;
+      color: var(--accent);
+      font-weight: 700;
+      font-family: var(--font-mono);
+    }
+
+    .check-list strong {
+      color: var(--text);
+    }
+
+    .note {
+      margin-top: 14px;
+      font-size: 0.86rem;
+      color: var(--text-muted);
+    }
+
+    .callout {
+      margin-top: 20px;
+      padding: 14px 16px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(212, 106, 106, 0.32);
+      border-left: 3px solid var(--danger);
+      background: var(--danger-bg);
+      font-size: 0.87rem;
+      color: #dfbcbc;
+    }
+
+    .callout strong {
+      color: #f3c4c4;
+    }
+
+    details {
+      margin-top: 14px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 14px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      list-style-position: inside;
+    }
+
+    summary:hover {
+      color: var(--text);
+    }
+
+    .doc-links {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .doc-link {
+      display: block;
+      padding: 14px 16px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      transition: border-color 0.15s ease;
+    }
+
+    .doc-link:hover {
+      border-color: var(--accent-dim);
+      text-decoration: none;
+    }
+
+    .doc-link strong {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+
+    .doc-link span {
+      display: block;
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 26px 0 36px;
+      color: var(--text-muted);
+      font-size: 0.84rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .footer-links a {
+      color: var(--text-secondary);
+    }
+
+    .footer-links a:hover {
+      color: var(--accent);
+    }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .hero-grid,
+      .two-col {
+        grid-template-columns: 1fr;
+      }
+
+      .card-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .doc-links {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .container {
+        padding: 0 16px;
+      }
+
+      .topbar-inner {
+        padding: 8px 0;
+      }
+
+      .nav-links {
+        gap: 12px;
+      }
+
+      .hero {
+        padding: 36px 0 28px;
+      }
+
+      .tui-body {
+        grid-template-columns: 1fr;
+      }
+
+      .tui-rail {
+        border-left: none;
+        border-top: 1px solid var(--border);
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 12px 18px;
+      }
+
+      .card-grid,
+      .cmd-list,
+      .doc-links {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+  </style>
 </head>
 <body>
-    <header>
-        <div class="container">
-            <h1>Monti</h1>
-            <p class="tagline">Difficulty-based model router for coding agents, powered only by the subscriptions you already pay for</p>
-        </div>
-    </header>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Monti</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#providers">Providers</a>
+        <a href="#proxy">Proxy &amp; Modes</a>
+        <a href="#security">Security</a>
+        <a class="nav-gh" href="https://github.com/mmorri/monti" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
 
-    <nav>
-        <div class="container">
-            <a href="#features">Features</a>
-            <a href="#providers">Providers</a>
-            <a href="#quickstart">Quickstart</a>
-            <a href="#opencode">opencode</a>
-            <a href="#modes">Modes</a>
-            <a href="#security">Security</a>
-            <a href="https://github.com/mmorri/monti" target="_blank">GitHub</a>
-        </div>
-    </nav>
+  <main>
+    <div class="container hero">
+      <div class="hero-grid">
+        <div>
+          <div class="eyebrow">Subscription-only · No API keys · Fail closed</div>
+          <h1>Route every coding task to the <span>right subscription</span></h1>
+          <p class="hero-lead">
+            Monti is a difficulty-based model router and interactive terminal coding agent powered
+            only by the AI subscriptions you already pay for. Every turn is routed across your
+            logged-in wallets, rotated on rate limits, and served via a <strong>Textual TUI</strong>
+            or a local <strong>OpenAI-compatible proxy</strong>.
+          </p>
 
-    <main class="container">
-        <section id="intro">
-            <p class="lead">
-                Every request is classified (trivial / easy / medium / hard) and routed to one of
-                four tiers: everyday, moderate, high, very_high. Each tier is an ordered pool of
-                interchangeable candidates across your Kimi, Anthropic, Meta Muse, Windsurf, OpenAI,
-                Copilot, xAI, Cursor, and Z.ai subscriptions. Same model on two subscriptions? List
-                it twice: the router burns the wallet you prefer and rotates when one cools down.
-                OAuth login only. <strong>No API keys anywhere</strong>: not stored, not accepted,
-                not even as a fallback. Fail closed, always.
-            </p>
+          <div class="install-bar">
+            <code><span class="prompt">$</span>uv tool install git+https://github.com/mmorri/monti</code>
+            <button class="copy-btn" type="button" data-copy="uv tool install git+https://github.com/mmorri/monti" aria-label="Copy install command">Copy</button>
+          </div>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+            <a class="btn btn-secondary" href="#proxy">Use with opencode</a>
+            <a class="btn btn-secondary" href="https://github.com/mmorri/monti" target="_blank" rel="noopener">Source on GitHub</a>
+          </div>
+          <p class="hero-meta">Python 3.11+ · macOS &amp; Linux · OAuth login only, zero API keys</p>
+        </div>
+
+        <figure class="tui-window" aria-label="Preview of Monti's Textual TUI showing color-coded chat and tool blocks on the left and a right rail with mode, wallet, model, effort, and tools.">
+          <div class="tui-chrome">
+            <div class="tui-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+            <span>monti — ~/proj</span>
+            <span>sandbox: bwrap</span>
+          </div>
+          <div class="tui-body">
+            <div class="tui-main">
+              <div class="tui-blocks">
+                <div class="tui-block tui-user">
+                  <span class="tui-block-label">you</span>
+                  Check why router cooldown tests flake and fix it
+                </div>
+                <div class="tui-block tui-tool">
+                  <strong>▸ read_file</strong> tests/test_router.py<br>
+                  <strong>▸ shell</strong> pytest tests/test_router.py -q
+                </div>
+                <div class="tui-block tui-assistant">
+                  Found clock skew in the 429 cooldown check. Patched to use monotonic time; all 14 router tests pass.
+                </div>
+              </div>
+              <div class="tui-composer">Message Monti…  (/help)</div>
+            </div>
+            <div class="tui-rail">
+              <div class="rail-title">Monti</div>
+              <div class="rail-group">
+                <span class="rail-label">mode</span>
+                <span class="rail-val">auto</span>
+              </div>
+              <div class="rail-group">
+                <span class="rail-label">wallet</span>
+                <span class="rail-val rail-active">Z.ai</span>
+                <span class="rail-val rail-idle">Kimi</span>
+                <span class="rail-val rail-idle">Anthropic</span>
+                <span class="rail-val rail-idle">OpenAI</span>
+              </div>
+              <div class="rail-group">
+                <span class="rail-label">model</span>
+                <span class="rail-val rail-val-model">GLM 5.3 Flash</span>
+              </div>
+              <div class="rail-group">
+                <span class="rail-label">effort</span>
+                <span class="rail-val">medium</span>
+              </div>
+              <div class="rail-group">
+                <span class="rail-label">tools</span>
+                <span class="rail-val">read_file<br>edit_file<br>shell</span>
+              </div>
+            </div>
+          </div>
+          <div class="tui-footer">
+            <span>/models · /effort · /permissions</span>
+            <span>Ctrl+Shift+←/→ wallet</span>
+          </div>
+        </figure>
+      </div>
+    </div>
+
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <h2>Built for multi-subscription coding workflows</h2>
+          <p>
+            One local daemon and terminal agent across your existing plans — cheap and fast by
+            default, stepping up only when the task calls for it.
+          </p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <span class="card-tag">01 / ROUTING</span>
+            <h3>Heuristic-first classification</h3>
             <p>
-                Monti is a standalone local service, not a plugin or a fork. It works with
-                <a href="https://opencode.ai">opencode</a> (first-class, via a 10-line config) and
-                any OpenAI-compatible client, and it ships its own minimal terminal agent for
-                quick tasks.
+              Local rules handle short and obvious turns with zero round-trips (defaulting to
+              <code>everyday</code>). Only ambiguous or long turns hit a free-first flash
+              classifier (latest user turn only, 1s timeout).
             </p>
-        </section>
+          </article>
 
-        <section id="features">
-            <h2>Features</h2>
-            <div class="feature-grid">
-                <div class="feature">
-                    <h3>Free Classification</h3>
-                    <p>Difficulty classification runs on a free-first pool, so routing itself
-                       costs about nothing. Only short task excerpts are sent to the
-                       classifier.</p>
-                </div>
-                <div class="feature">
-                    <h3>Wallet Rotation</h3>
-                    <p>Each tier lists candidates in your preference order. A 429 or quota
-                       refusal cools that wallet down and the next wallet serves. Same
-                       quality band, different subscription.</p>
-                </div>
-                <div class="feature">
-                    <h3>Session Escalation</h3>
-                    <p>In <code>weak-first-escalate</code> mode, sessions start at the routed
-                       tier and climb one rung after repeated tool errors or an explicit
-                       "this isn't working".</p>
-                </div>
-                <div class="feature">
-                    <h3>Live Model Catalogs</h3>
-                    <p><code>monti models</code> lists the live catalog of every logged-in
-                       subscription, so pinning a model never means guessing IDs.</p>
-                </div>
-                <div class="feature">
-                    <h3>Token Safety</h3>
-                    <p>Subscription tokens live in mode 0600 files with atomic writes,
-                       per-provider refresh locks, and one-retry-on-401, then a clear
-                       <code>RELOGIN_REQUIRED</code>. Tokens are never logged.</p>
-                </div>
-                <div class="feature">
-                    <h3>Config Guardrails</h3>
-                    <p>Config containing anything key-shaped is rejected at load time, and
-                       a source-scan test fails the build on key-shaped strings or env
-                       reads.</p>
-                </div>
+          <article class="card">
+            <span class="card-tag">02 / WALLETS</span>
+            <h3>Automatic wallet rotation</h3>
+            <p>
+              Each tier (<code>everyday</code>, <code>moderate</code>, <code>high</code>,
+              <code>very_high</code>) is an ordered subscription pool. On a 429 or quota refusal,
+              that wallet cools down and the next subscription serves before climbing a tier.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">03 / MODELS &amp; EFFORT</span>
+            <h3>Wallet-agnostic <code>/models</code> &amp; <code>/effort</code></h3>
+            <p>
+              Pick any coding model family across your logged-in subscriptions with
+              <code>/models</code> — Monti auto-binds the best ready wallet. Pair with the
+              <code>/effort low|medium|high|max</code> control.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">04 / TERMINAL UI</span>
+            <h3>Interactive Textual TUI</h3>
+            <p>
+              Color-coded chat, clipboard-paste, assistant, and tool blocks paired with a live
+              right rail (<code>mode</code>, <code>wallet</code>, <code>model</code>,
+              <code>effort</code>, <code>tools</code>). Use <code>monti --plain</code> or
+              <code>NO_COLOR</code> for the classic REPL.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">05 / SANDBOX</span>
+            <h3>Antigravity-style permissions</h3>
+            <p>
+              <code>action(target)</code> rules with <strong>Deny &gt; Ask &gt; Allow</strong>,
+              presets (<code>default</code>, <code>request_review</code>, <code>turbo</code>), and
+              network-isolated <code>bwrap</code> shell sandboxing by default.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">06 / LOCAL PROXY</span>
+            <h3>OpenAI-compatible server</h3>
+            <p>
+              Run <code>monti serve</code> as a standalone local service for
+              <a href="https://opencode.ai" target="_blank" rel="noopener">opencode</a> or any
+              OpenAI-compatible client, exposing <code>router-auto</code> and per-tier virtual
+              models.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <h2>Quickstart</h2>
+          <p>
+            Install as a standalone CLI tool, run <code>monti setup</code> to connect your
+            subscriptions, and Monti probes live catalogs to generate
+            <code>~/.config/model-router/config.yaml</code> automatically.
+          </p>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head">
+            <span>CLI install &amp; setup</span>
+            <button class="copy-btn" type="button" data-copy="uv tool install git+https://github.com/mmorri/monti
+monti setup
+monti doctor
+monti models
+monti">Copy</button>
+          </div>
+          <pre><code>uv tool install git+https://github.com/mmorri/monti   <span class="code-comment"># or: pipx install git+https://github.com/mmorri/monti</span>
+monti setup           <span class="code-comment"># connect subscriptions, probe live catalogs, save config</span>
+monti doctor          <span class="code-comment"># verify config, 0600 token permissions, and catalogs (--probe for live ping)</span>
+monti models          <span class="code-comment"># live catalogs + pool status (--all for full catalogs)</span>
+monti stats           <span class="code-comment"># summarize routing, wallet rotations, escalations, and latency</span>
+monti                 <span class="code-comment"># launch interactive TUI (monti --plain for classic REPL)</span></code></pre>
+        </div>
+
+        <div class="cmd-list" aria-label="Interactive slash commands">
+          <div class="cmd-item"><code>/models</code> List &amp; pick any coding family across logged-in subscriptions</div>
+          <div class="cmd-item"><code>/effort</code> Set effort level: <code>low</code>, <code>medium</code>, <code>high</code>, <code>max</code></div>
+          <div class="cmd-item"><code>/mode</code> Switch routing mode (<code>auto</code>, pinned tier, or <code>weak-first-escalate</code>)</div>
+          <div class="cmd-item"><code>/wallet</code> Inspect or rotate active subscription (or <code>Ctrl+Shift+←/→</code>)</div>
+          <div class="cmd-item"><code>/permissions</code> View or switch policy preset; <code>/allow</code> to approve rules</div>
+          <div class="cmd-item"><code>/status</code> Show active mode, ready subscriptions, pools, and catalog status</div>
+        </div>
+
+        <details>
+          <summary>Install from a git checkout (for development)</summary>
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>Development checkout</span>
+              <button class="copy-btn" type="button" data-copy="git clone https://github.com/mmorri/monti &amp;&amp; cd monti
+uv venv &amp;&amp; uv pip install -e .
+source .venv/bin/activate
+monti login kimi">Copy</button>
             </div>
-        </section>
-
-        <section id="providers">
-            <h2>Provider support</h2>
-            <div class="options-table">
-                <table>
-                    <tr><th>Provider</th><th>Login</th><th>Chat</th></tr>
-                    <tr><td><code>kimi</code> (kimi.ai)</td><td>Device flow</td><td>Yes</td></tr>
-                    <tr><td><code>anthropic</code> (Claude Pro/Max)</td><td>PKCE browser</td><td>Yes</td></tr>
-                    <tr><td><code>muse</code> (Meta Muse Code)</td><td>Device flow + key mint</td><td>Yes</td></tr>
-                    <tr><td><code>windsurf</code> (Cognition)</td><td>Browser OAuth</td><td>Yes (Connect-RPC)</td></tr>
-                    <tr><td><code>openai</code> (ChatGPT/Codex)</td><td>PKCE browser</td><td>Yes (Responses API)</td></tr>
-                    <tr><td><code>zai</code> (GLM Coding Plan)</td><td>Plan key, interactive login only</td><td>Yes</td></tr>
-                    <tr><td><code>copilot</code> (GitHub Copilot)</td><td>Device flow</td><td>Yes</td></tr>
-                    <tr><td><code>xai</code> (Grok)</td><td>PKCE browser</td><td>Yes</td></tr>
-                    <tr><td><code>cursor</code></td><td>PKCE browser</td><td>Not ported, fails closed</td></tr>
-                </table>
-            </div>
-            <p>Narrow, documented exception: plans with no portable OAuth flow (currently Z.ai)
-               accept the plan key interactively via <code>monti login zai</code> only, never
-               from config or environment. See SPEC.md.</p>
-        </section>
-
-        <section id="quickstart">
-            <h2>Quickstart</h2>
-            <p>Requires <strong>Python 3.11+</strong> on <strong>macOS or Linux</strong>.</p>
-
-            <h3>As a CLI tool (recommended)</h3>
-            <div class="code-block">
-                <pre><code>uv tool install git+https://github.com/mmorri/monti   # or: pipx install git+https://github.com/mmorri/monti
-monti setup           # connect subscriptions, auto-picks models, saves config
-monti models          # live catalogs + pool status
-monti                 # interactive session (/help for commands)</code></pre>
-            </div>
-            <p><code>monti setup</code> walks you through each provider login (skip what you
-               don't have), probes the live catalog of everything connected, and builds the
-               tier pools plus the free-first classifier from what actually exists on your
-               accounts.</p>
-
-            <h3>From a checkout (for development)</h3>
-            <div class="code-block">
-                <pre><code>git clone https://github.com/mmorri/monti &amp;&amp; cd monti
-uv venv &amp;&amp; uv pip install -e .      # or: python3 -m venv .venv &amp;&amp; .venv/bin/pip install -e .
-source .venv/bin/activate           # without this, `monti` is not on PATH
+            <pre><code>git clone https://github.com/mmorri/monti &amp;&amp; cd monti
+uv venv &amp;&amp; uv pip install -e .      <span class="code-comment"># or: python3 -m venv .venv &amp;&amp; .venv/bin/pip install -e .</span>
+source .venv/bin/activate
 monti login kimi</code></pre>
-            </div>
-        </section>
+          </div>
+        </details>
+      </div>
+    </section>
 
-        <section id="opencode">
-            <h2>Use with opencode</h2>
-            <div class="code-block">
-                <pre><code>monti serve          # or: model-router serve --config &lt;path&gt;</code></pre>
+    <section id="providers">
+      <div class="container">
+        <div class="section-head">
+          <h2>Supported subscriptions</h2>
+          <p>
+            Authenticate directly with your existing accounts. Live model catalogs refresh
+            automatically (6-hour TTL under <code>~/.config/model-router/catalogs.json</code>) so
+            you never guess a model ID.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Provider</th>
+                <th>Subscription</th>
+                <th>Login flow</th>
+                <th>Chat transport</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>kimi</code></td>
+                <td>kimi.ai (CN kimi.com optional)</td>
+                <td>Device flow</td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>anthropic</code></td>
+                <td>Claude Pro / Max</td>
+                <td>PKCE browser</td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>muse</code></td>
+                <td>Meta Muse Code</td>
+                <td>Device flow + key mint</td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>windsurf</code></td>
+                <td>Cognition / Windsurf</td>
+                <td>Browser OAuth</td>
+                <td><span class="badge badge-ok">Connect-RPC</span></td>
+              </tr>
+              <tr>
+                <td><code>openai</code></td>
+                <td>ChatGPT / Codex</td>
+                <td>PKCE browser</td>
+                <td><span class="badge badge-ok">Responses API</span></td>
+              </tr>
+              <tr>
+                <td><code>zai</code></td>
+                <td>GLM Coding Plan</td>
+                <td>Plan key<sup>1</sup></td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>copilot</code></td>
+                <td>GitHub Copilot</td>
+                <td>Device flow</td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>xai</code></td>
+                <td>Grok</td>
+                <td>PKCE browser</td>
+                <td><span class="badge badge-ok">Ready</span></td>
+              </tr>
+              <tr>
+                <td><code>cursor</code></td>
+                <td>Cursor</td>
+                <td>PKCE browser</td>
+                <td><span class="badge badge-muted">Not ported · fails closed</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">
+          <sup>1</sup> Narrow, documented exception: plans without a portable OAuth flow
+          (currently Z.ai) accept the plan key interactively via <code>monti login zai</code> only
+          — never from config files, headers, or environment variables. See
+          <a href="https://github.com/mmorri/monti/blob/main/SPEC.md" target="_blank" rel="noopener">SPEC.md</a>.
+        </p>
+      </div>
+    </section>
+
+    <section id="proxy">
+      <div class="container">
+        <div class="section-head">
+          <h2>Local proxy &amp; routing modes</h2>
+          <p>
+            Start <code>monti serve</code> to expose an OpenAI-compatible endpoint on
+            <code>127.0.0.1:8787/v1</code>. Responses include <code>X-Router-Tier</code>,
+            <code>X-Router-Provider</code>, <code>X-Router-Model</code>, and
+            <code>X-Router-Verdict</code> headers; <code>GET /health</code> reports live tier
+            readiness.
+          </p>
+        </div>
+
+        <div class="two-col">
+          <div>
+            <div class="code-wrap">
+              <div class="code-head">
+                <span>Run proxy &amp; print opencode config</span>
+                <button class="copy-btn" type="button" data-copy="monti serve
+monti opencode">Copy</button>
+              </div>
+              <pre><code>monti serve          <span class="code-comment"># or: model-router serve --config &lt;path&gt;</span>
+monti opencode       <span class="code-comment"># prints the JSON block for your active port</span></code></pre>
             </div>
-            <div class="code-block">
-                <pre><code>{
+
+            <div class="code-wrap">
+              <div class="code-head">
+                <span>opencode.json</span>
+                <button class="copy-btn" type="button" data-copy='{
+  "provider": {
+    "model-router": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8787/v1" },
+      "models": {
+        "router-auto":      { "name": "Router · auto" },
+        "router-everyday":  { "name": "Router · everyday" },
+        "router-moderate":  { "name": "Router · moderate" },
+        "router-high":      { "name": "Router · high" },
+        "router-very-high": { "name": "Router · very high" }
+      }
+    }
+  }
+}'>Copy</button>
+              </div>
+              <pre><code>{
   "provider": {
     "model-router": {
       "npm": "@ai-sdk/openai-compatible",
@@ -158,62 +1261,151 @@ monti login kimi</code></pre>
   }
 }</code></pre>
             </div>
-            <p>Pick a router model in opencode's model picker, or send an
-               <code>X-Router-Mode</code> header from any client.</p>
-        </section>
+          </div>
 
-        <section id="modes">
-            <h2>Modes</h2>
-            <div class="options-table">
-                <table>
-                    <tr><th>Mode</th><th>Behavior</th></tr>
-                    <tr><td><code>auto</code> (default)</td>
-                        <td>Classify each request: trivial goes to everyday, easy to moderate,
-                            medium to high, hard to very_high.</td></tr>
-                    <tr><td><code>everyday-only</code> / <code>moderate-only</code> / <code>high-only</code> / <code>very-high-only</code></td>
-                        <td>Pin the tier.</td></tr>
-                    <tr><td><code>weak-first-escalate</code></td>
-                        <td>Start at the routed tier; climb one rung after N consecutive tool
-                            errors or an explicit signal. Sessions tracked via the
-                            <code>X-Router-Session</code> header.</td></tr>
-                </table>
-            </div>
-        </section>
-
-        <section id="security">
-            <h2>Security model</h2>
-            <ul class="requirements">
-                <li>Subscription OAuth tokens are the only credentials, stored mode 0600 and
-                    never logged; errors are status-only.</li>
-                <li>Config containing anything key-shaped is rejected at load time.</li>
-                <li>The terminal agent's file tools are workspace-confined; writes, edits, and
-                    shell commands require interactive approval (or explicit
-                    <code>--yes</code>).</li>
-            </ul>
-        </section>
-
-        <section id="docs">
-            <h2>Documentation</h2>
-            <ul>
-                <li><a href="https://github.com/mmorri/monti/blob/main/SPEC.md">SPEC.md</a>,
-                    design spec, including the plan-key exception.</li>
-                <li><a href="https://github.com/mmorri/monti/blob/main/docs/TRANSPORTS.md">docs/TRANSPORTS.md</a>,
-                    per-provider transport status and the Cursor decision record.</li>
-                <li><a href="https://github.com/mmorri/monti/blob/main/THIRD_PARTY.md">THIRD_PARTY.md</a>,
-                    attributions for the MIT-licensed OAuth flows this project ports.</li>
-            </ul>
-            <p class="warning"><strong>Disclaimer.</strong> Monti authenticates with your
-               personal subscriptions the same way the providers' own CLI clients do. Some
-               providers' terms of service may not contemplate third-party clients using
-               subscription tokens; you are responsible for how you use your own accounts.
-               This project is not affiliated with or endorsed by any provider.</p>
-        </section>
-    </main>
-
-    <footer>
-        <div class="container">
-            <p>&copy; 2026 Monti Project | <a href="https://github.com/mmorri/monti">GitHub</a> | <a href="https://github.com/mmorri/monti/blob/main/LICENSE">License</a></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Mode</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>auto</code><br><span class="note">default</span></td>
+                  <td>
+                    Classify each request: <code>trivial</code> / <code>easy</code> &rarr;
+                    <code>everyday</code>, <code>medium</code> &rarr; <code>moderate</code>,
+                    <code>hard</code> &rarr; <code>very_high</code>. Cheap by default; steps up
+                    only when needed.
+                  </td>
+                </tr>
+                <tr>
+                  <td><code>everyday-only</code><br><code>moderate-only</code><br><code>high-only</code><br><code>very-high-only</code></td>
+                  <td>
+                    Pin the tier directly, or select the matching <code>router-*</code> virtual
+                    model in any OpenAI-compatible client.
+                  </td>
+                </tr>
+                <tr>
+                  <td><code>weak-first-escalate</code></td>
+                  <td>
+                    Start at the routed tier; climb one rung after consecutive tool errors or an
+                    explicit signal ("this isn't working"). Tracked via
+                    <code>X-Router-Session</code>.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
-    </footer>
+      </div>
+    </section>
+
+    <section id="security">
+      <div class="container">
+        <div class="section-head">
+          <h2>Security &amp; sandbox model</h2>
+          <p>
+            Designed to keep credentials isolated, reject API keys everywhere, and bound what the
+            terminal agent can execute.
+          </p>
+        </div>
+
+        <ul class="check-list">
+          <li>
+            <strong>Subscription tokens only, mode 0600:</strong> stored under
+            <code>~/.config/model-router/&lt;provider&gt;/auth.json</code> with atomic writes,
+            per-provider refresh locks, and one-retry-on-401 before returning
+            <code>RELOGIN_REQUIRED</code>. Tokens are never logged; HTTP errors are status-only.
+          </li>
+          <li>
+            <strong>Hard no-API-key guardrails:</strong> any key-shaped field in
+            <code>config.yaml</code> is rejected at load time, and a source-scan test fails the
+            build on key-shaped strings or secret env reads.
+          </li>
+          <li>
+            <strong>Antigravity-style permissions &amp; <code>bwrap</code> sandbox:</strong>
+            <code>action(target)</code> rules evaluate <strong>Deny &gt; Ask &gt; Allow</strong>
+            with presets <code>default</code>, <code>request_review</code>, and
+            <code>turbo</code> (<code>--yes</code>), optional
+            <code>~/.config/model-router/permissions.yaml</code>, and <code>--add-dir</code> for
+            extra folders. Under <code>default</code>, workspace reads/writes are allowed and
+            shell commands run inside a network-isolated bubblewrap sandbox when
+            <code>bwrap</code> is available; internet access (<code>fetch_url</code>) and
+            host/network shell prompt for allow-once, allow-session, or deny.
+          </li>
+          <li>
+            <strong>Local telemetry only:</strong> request and classification history are logged
+            locally to <code>~/.config/model-router/logs/</code> and summarized with
+            <code>monti stats</code>.
+          </li>
+        </ul>
+
+        <div class="callout">
+          <strong>Disclaimer.</strong> Monti authenticates with your personal subscriptions the
+          same way providers' own CLI clients do. Some providers' terms of service may not
+          contemplate third-party clients using subscription tokens; you are responsible for how
+          you use your own accounts. Provider gateways change without notice — when they do,
+          transports fail closed with clear errors. Not affiliated with or endorsed by any
+          provider.
+        </div>
+      </div>
+    </section>
+
+    <section id="docs">
+      <div class="container">
+        <div class="section-head">
+          <h2>Documentation</h2>
+        </div>
+
+        <div class="doc-links">
+          <a class="doc-link" href="https://github.com/mmorri/monti/blob/main/SPEC.md" target="_blank" rel="noopener">
+            <strong>SPEC.md</strong>
+            <span>Architecture, routing invariants, and the narrow plan-key exception.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/mmorri/monti/blob/main/docs/MODELS.md" target="_blank" rel="noopener">
+            <strong>docs/MODELS.md</strong>
+            <span>Subscription model survey, family IDs vs. effort mapping, and catalog caching.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/mmorri/monti/blob/main/docs/TRANSPORTS.md" target="_blank" rel="noopener">
+            <strong>docs/TRANSPORTS.md</strong>
+            <span>Per-provider transport notes and the Cursor fail-closed decision record.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/mmorri/monti/blob/main/THIRD_PARTY.md" target="_blank" rel="noopener">
+            <strong>THIRD_PARTY.md</strong>
+            <span>Attributions for MIT-licensed OAuth flows ported into Monti.</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>Monti · Subscription-only model router &amp; terminal agent</span>
+      <div class="footer-links">
+        <a href="https://github.com/mmorri/monti" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/mmorri/monti/blob/main/README.md" target="_blank" rel="noopener">README</a>
+        <a href="https://github.com/mmorri/monti/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = btn.getAttribute("data-copy");
+        if (!text || !navigator.clipboard) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          const prev = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        } catch (_) {}
+      });
+    });
+  </script>
 </body>
 </html>

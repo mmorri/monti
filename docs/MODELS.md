@@ -7,6 +7,23 @@ ranked: **live catalog** (`monti models` against your own logins) beats
 unverified pool entry fails its tier fast instead of rotating, so unverified
 IDs stay commented out in `config.yaml` until confirmed.
 
+## Families vs effort
+
+Monti separates **model family** (what `/models` and tier pools store) from
+**effort** (`low` / `medium` / `high` / `max`, default `medium`, shown on
+the right rail and via `/effort`).
+
+- Pools store family IDs for effort-suffixed catalogs (e.g. Windsurf `gpt-5-5`,
+  not `gpt-5-5-medium`).
+- At request time Monti applies effort per provider:
+  - **Windsurf** (and any effort-suffixed catalog): selects the matching UID (`swe-2-flash-medium`, `gpt-5-5-high`, etc.).
+  - **OpenAI Codex** (Responses API): sends `reasoning: {"effort": ...}` (`max` → `xhigh`) on GPT-5/GPT-6/o-series models.
+  - **Anthropic** (Messages API): sends `output_config: {"effort": ...}` on Claude 5.x, Opus 4.5+, and Sonnet 4.6+ (omitted on `claude-haiku-4-5`, which rejects it).
+  - **Other models** (Z.ai, Kimi, Muse, Copilot, xAI, Haiku 4.5): bare ID only; the right rail shows `medium (n/a)` muted while preserving your chosen effort for when routing shifts to an effort-capable model.
+- Live catalogs are cached under `~/.config/model-router/catalogs.json`
+  (0600) with a **6 hour** TTL and refreshed on `monti models` / doctor /
+  chat / serve startup.
+
 Benchmarks: SWE-bench Verified is frozen since Feb 2026 (quoted for older
 models only); current signal is Terminal-Bench 4.0 / DeepSWE v1.1 /
 Artificial-Analysis Coding Agent Index. See the 2026-10-05 research notes in
@@ -67,20 +84,18 @@ Astra) and Codex CLI version (Astra needs ≥0.153.0):
 ## windsurf (Cognition) — live catalog ✅ (2026-10-06, 280 UIDs)
 
 `opencode-windsurf-auth` documents 94 IDs, but the live per-account catalog
-is authoritative — and it differs: plain `gpt-5.5` does NOT exist (use
-`gpt-5-5-medium` + `-low`/`-high`/`-max` effort suffixes), Fable UIDs are
-`claude-fable-5-1-medium` (etc.), Opus 4.7 is `claude-opus-4-7-medium`.
-Also live: `swe-1-7` (+`-lightning`), `kimi-k3-high`, `kimi-k2-7`,
-`deepseek-v4-pro-max`, `gemini-3-5-flash-medium`. Effort suffixes
-(`-low/-medium/-high/-max`, `-fast`, `-thinking`) are part of the UID —
-always copy the exact string from `monti models`.
+is authoritative — and it differs: plain `gpt-5.5` does NOT exist on the
+wire (Monti pools the family `gpt-5-5` and `/effort` selects
+`-low`/`-medium`/`-high`/`-max`). Fable family is `claude-fable-5-1`;
+Opus 4.7 family is `claude-opus-4-7`. Also live: `swe-1-7`, `kimi-k3`,
+`deepseek-v4-pro`, `gemini-3-5-flash`. Use `monti models --all` for the
+exact per-account UIDs.
 
-## copilot (GitHub Copilot) — vendor docs, not in default pools
+## copilot (GitHub Copilot) — vendor docs ✅
 
 30+ models incl. Fable 5.1, Opus 5, Sonnet 5, GPT-5.5/5.6 family, Gemini
-flashes, Grok 4.5/4.6, Kimi K3. Usable today via
-`monti --model copilot/<id from catalog>` / `/model`; not pooled by default
-(pending your call on which wallet should burn first).
+flashes, Grok 4.5/4.6, Kimi K3. Pooled by family in `config.yaml` /
+`KNOWN_TIERS`; live catalog still wins via `monti models`.
 
 ## cursor — chat not ported
 
@@ -91,7 +106,7 @@ No pool entries until a transport exists.
 
 | Tier | Wallets in burn order |
 |---|---|
-| everyday | zai/flash → kimi/highspeed |
-| moderate | kimi/for-coding → windsurf/gpt-5.5 (+ anthropic/haiku-4-5 once verified) |
-| high | zai/5.3 → anthropic/sonnet-5-5 → kimi/k3 → muse/spark-1.3 → openai/sol |
-| very_high | anthropic/fable-5-1 → anthropic/opus-5-5 → openai/astra → muse/spark-1.3 (+ windsurf/fable once verified) |
+| everyday | zai/flash → kimi/highspeed → copilot/gpt-5.5 → windsurf/gemini-flash → xai/grok-4.5 |
+| moderate | kimi/for-coding → windsurf/gpt-5-5 → anthropic/haiku → copilot/haiku → openai/6.1-sol → xai/grok-4.6 |
+| high | zai/5.3 → anthropic/sonnet → kimi/k3 → muse/spark → openai/sol → windsurf/sonnet → … |
+| very_high | anthropic/fable → anthropic/opus → openai/astra → muse/spark → windsurf/fable → … |

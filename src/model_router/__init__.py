@@ -3,7 +3,7 @@
 No API keys anywhere: not stored, not accepted, not even as a fallback.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 VIRTUAL_MODELS = ("router-auto", "router-everyday", "router-moderate",
                   "router-high", "router-very-high")

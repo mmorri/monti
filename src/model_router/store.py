@@ -66,16 +66,27 @@ class TokenStore:
         return creds
 
     def save(self, provider: str, creds: Credentials) -> Path:
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
         directory = self.root / provider
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             os.chmod(directory, 0o700)
         except OSError:
             pass
         path = directory / "auth.json"
         fd, tmp = tempfile.mkstemp(dir=str(directory), prefix=".auth-", suffix=".tmp")
+        closed = False
         try:
-            with os.fdopen(fd, "w") as handle:
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                closed = True
                 json.dump(creds.to_dict(), handle, indent=2)
                 handle.write("\n")
                 handle.flush()
@@ -83,6 +94,11 @@ class TokenStore:
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
         finally:
+            if not closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp)
             except OSError:

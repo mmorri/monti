@@ -12,15 +12,15 @@ Fail closed, always.
 
 Monti is a standalone local service, not a plugin or a fork. It works with
 [opencode](https://opencode.ai) (first-class, via a 10-line config) and any
-OpenAI-compatible client — and it ships its own minimal terminal agent for
-quick tasks.
+OpenAI-compatible client — and it ships its own terminal session UI for
+quick tasks (Textual TUI; `monti --plain` for the classic REPL).
 
 ## What it does
 
-- **Classifies free**: difficulty classification (trivial/easy/medium/hard)
-  runs on a free-first pool — the Muse contributor tier (near-free quota in
-  exchange for training on prompts; only ~2k task excerpts are sent) leads,
-  with high-quota flash wallets behind it. Routing itself costs ~nothing.
+- **Orchestrates cheap + fast**: Cursor-Router-style — local heuristic
+  first (default **easy** → everyday), flash model only when the turn is
+  ambiguous/long. Classifier pool: GLM Coding Plan flash → Muse contributor
+  → kimi highspeed; latest user turn only, max_tokens=16, 1s timeout.
 - **Rotates wallets**: each tier is a pool of provider/model candidates in
   your preference order. A 429/quota refusal cools that wallet down for
   `cooldown_seconds` (default 300s) and the next wallet serves — same
@@ -34,6 +34,10 @@ quick tasks.
 - **Keeps tokens safe**: `~/.config/model-router/<provider>/auth.json`,
   mode 0600, atomic writes, per-provider refresh locks, one-retry-on-401 then
   a clear `RELOGIN_REQUIRED:<provider>`.
+- **Terminal session UI**: interactive `monti` uses a Textual TUI — Grok-style
+  color blocks for chat / tool output / clipboard paste, OpenCode-style right
+  column for mode, wallet, tiers, and recent tools. Use `monti --plain` (or
+  `NO_COLOR`) for the classic line REPL.
 
 ## Provider support
 
@@ -62,9 +66,15 @@ Requires **Python 3.11+** on **macOS or Linux**.
 ```sh
 uv tool install git+https://github.com/mmorri/monti   # or: pipx install git+https://github.com/mmorri/monti
 monti setup           # connect subscriptions → auto-picks models → saves config
-monti models          # live catalogs + pool status
-monti                 # interactive session (/help for commands)
+monti doctor          # verify config, token permissions, and live catalogs (--probe for live ping)
+monti models          # live catalogs + pool status (--all for full catalogs)
+monti                 # interactive TUI session (/help; monti --plain for classic REPL)
 ```
+
+In chat/TUI: `/models` lists every coding family from your logged-in
+subscriptions (wallet-agnostic); `/effort low|medium|high|max` sets the
+effort level (default **medium**, shown on the right rail).
+Catalogs refresh automatically (6h TTL under `~/.config/model-router/catalogs.json`).
 
 `monti setup` walks you through each provider login (skip what you don't
 have), probes the live catalog of everything connected, and builds the
@@ -94,7 +104,8 @@ $EDITOR ~/.config/model-router/config.yaml          # pin your tiers
 monti serve                                         # uses it anywhere
 ```
 
-Tiers pin one model each; `monti models` lists every logged-in provider's
+Each tier holds an ordered pool of `{provider, model}` candidates;
+`monti models` (or `monti models --all`) lists every logged-in provider's
 live catalog so you never guess a model ID. Without any config file Monti
 uses built-in defaults (kimi fast lanes, muse high, anthropic top).
 
@@ -102,6 +113,7 @@ uses built-in defaults (kimi fast lanes, muse high, anthropic top).
 
 ```sh
 monti serve          # or: model-router serve --config <path>
+monti opencode       # prints the opencode JSON block below for your active port
 ```
 
 ```json
@@ -124,12 +136,14 @@ monti serve          # or: model-router serve --config <path>
 
 Pick a router model in opencode's model picker, or send an
 `X-Router-Mode: auto|everyday-only|moderate-only|high-only|very-high-only|weak-first-escalate`
-header from any client.
+header from any client. Responses include `X-Router-Tier`, `X-Router-Provider`,
+`X-Router-Model`, and `X-Router-Verdict` headers; `GET /health` reports live
+tier readiness.
 
 ## Modes
 
-- `auto` (default): classify each request; trivial→everyday, easy→moderate,
-  medium→high, hard→very_high.
+- `auto` (default): classify each request; trivial/easy→everyday,
+  medium→moderate, hard→very_high (cheap by default; step up when needed).
 - `everyday-only` / `moderate-only` / `high-only` / `very-high-only`: pin the tier.
 - `weak-first-escalate`: start at the routed tier; climb one rung after N
   consecutive tool errors or an explicit signal ("this isn't working", …).
@@ -141,14 +155,26 @@ header from any client.
   never logged; errors are status-only (no token material in URLs or bodies).
 - Config containing anything key-shaped is rejected at load time, and a
   source-scan test fails the build on key-shaped strings or env reads.
-- The terminal agent's file tools are workspace-confined; writes, edits, and
-  shell commands require interactive approval (or explicit `--yes`).
+- `monti serve` binds `127.0.0.1` only without proxy authentication
+  (single-user trusted-host model: any local process on the machine can reach
+  the localhost proxy).
+- Permissions follow an Antigravity (`agy`)-style model: `action(target)` rules
+  with Deny > Ask > Allow, presets `default` / `request_review` / `turbo`
+  (`--yes`), optional `~/.config/model-router/permissions.yaml`, and
+  `--add-dir` for extra folders. Monti's own config/token store root is always
+  denied to agent file tools, even under `turbo` / `--yes` / `--add-dir`.
+  Under `default`, workspace reads/writes are free and shell runs in a
+  network-isolated bubblewrap sandbox when `bwrap` is available; internet
+  (`fetch_url`) and host/network shell ask first. Approvals support
+  allow-once / allow-session / deny (`/permissions`, `/allow`).
 
 ## Logs
 
 - `~/.config/model-router/logs/requests.jsonl` — per call: verdict, tier,
   model, latency, tokens, fallback, errors.
 - `~/.config/model-router/logs/classifications.jsonl` — every verdict.
+- `monti stats` (optionally `--last N`) summarizes request volume, rotations,
+  escalations, avg/p95 latency, token totals, and classifier hit rates.
 
 ## Tests
 

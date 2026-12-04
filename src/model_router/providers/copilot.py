@@ -1,4 +1,4 @@
-"""Muse subscription auth: GitHub device flow + copilot_internal exchange.
+"""GitHub Copilot subscription auth: GitHub device flow + copilot_internal exchange.
 
 Port of opencodex src/oauth/github-copilot.ts (MIT, see THIRD_PARTY.md):
 device code via the public VS Code GitHub OAuth app
@@ -84,7 +84,7 @@ class CopilotProvider(Provider):
                     "device_code": device_code,
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                 }, headers={"Accept": "application/json"}, timeout=30.0).json()
-            except HttpStatusError:
+            except (HttpStatusError, OSError):
                 continue
             error = payload.get("error")
             if error in ("authorization_pending", "slow_down"):

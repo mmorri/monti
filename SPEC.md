@@ -32,8 +32,8 @@ opencode (or any OpenAI-compatible coding agent)
 │      lightweight heuristic fallback                  │
 │    - outputs one of: trivial | easy | medium | hard  │
 │ 2. Routing policy                                    │
-│    - trivial → everyday, easy → moderate,            │
-│      medium → high, hard → very_high                 │
+│    - trivial/easy → everyday, medium → moderate,     │
+│      hard → very_high (cheap default; escalate up)   │
 │    - each tier is an ordered pool of provider/model  │
 │      candidates (same quality, different wallets);  │
 │      on failure try the next wallet, then climb      │
@@ -67,9 +67,10 @@ Cursor subscription gateway / xAI subscription gateway
 - Default: ask a small fast model (via subscription) with a tiny prompt such
   as: `Rate this coding task's difficulty as exactly one word: trivial, easy,
   medium, or hard.` Keep it cheap — truncate the task to the first ~2k characters.
-- Fallback heuristic when the classifier is unreachable: keyword/length rules
-  (e.g. "typo", "rename" → trivial; "bug", "implement" → medium; "design",
-  "refactor", "architecture", "race condition" → hard; default → easy).
+- Heuristic-first (Cursor Compass-style): confident local rules skip the
+  flash round-trip; short/chitchat defaults to easy. Keyword/length rules
+  otherwise (e.g. "typo" → trivial; "bug", "implement" → medium; "design",
+  "refactor" → hard; default → easy). Flash model only when ambiguous/long.
 - Log every classification (timestamp, verdict, latency) for later tuning.
 
 ### 3. Routing policy (`config.yaml`)
@@ -105,6 +106,8 @@ policy:
   `X-Router-Mode` request header.
 
 ### 4. Proxy server
+- Binds `127.0.0.1` only without proxy authentication (single-user trusted-host
+  model: any local process on the machine can call the localhost proxy).
 - OpenAI-compatible endpoints:
   - `GET /v1/models` → lists `router-auto` plus the per-tier pins
     (`router-everyday`, `router-moderate`, `router-high`, `router-very-high`)
@@ -113,6 +116,24 @@ policy:
   gateway format as needed.
 - Request log per call: timestamp, classifier verdict, chosen tier/model,
   latency, token counts (when the provider reports them), errors.
+
+## Agent permissions (agy-style)
+
+Terminal agent tools use an Antigravity-inspired permission engine
+(`src/model_router/permissions.py`) plus an optional Linux bubblewrap sandbox
+(`src/model_router/sandbox.py`):
+
+- Rules are `action(target)` with Deny > Ask > Allow (`read_file`, `write_file`,
+  `read_url`, `command`).
+- Presets: `default` (workspace free + sandboxed shell when `bwrap` exists),
+  `request_review` (ask for writes/shell/URL), `turbo` (`--yes`; deny still wins).
+- Config: `~/.config/model-router/permissions.yaml`; CLI `--permission-preset`,
+  `--sandbox` / `--no-sandbox`, `--add-dir`.
+- Monti's own config/token store root (`MODEL_ROUTER_CONFIG_DIR` or
+  `~/.config/model-router`) is always denied to agent file tools, even under
+  `turbo` / `--yes` / `--add-dir`.
+- Interactive grants: allow once / allow session / deny; `/permissions`, `/allow`.
+- `fetch_url` is the first-class internet tool (`read_url` permission).
 
 ## Reuse — do not rebuild
 - **opencode** as the coding agent (point its base URL at the proxy).

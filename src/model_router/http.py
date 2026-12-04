@@ -58,6 +58,9 @@ def request(
             return HttpResponse(resp.status, resp.read(), raw_headers)
     except urllib.error.HTTPError as exc:
         raise HttpStatusError(method, url, exc.code) from None
+    except urllib.error.URLError as exc:
+        # Surface as OSError so long-poll loops can retry without crashing.
+        raise OSError(f"{method} {_redact_url(url)} network error: {exc.reason}") from None
 
 
 def get(url: str, **kwargs) -> HttpResponse:

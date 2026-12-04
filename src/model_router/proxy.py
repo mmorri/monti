@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import time
 import uuid
@@ -20,6 +21,10 @@ from .providers.base import ChatRequest
 from .router import Router
 from .store import TokenStore
 
+# Per-wallet cap so a slow classifier never stalls routing (~flash is fast).
+CLASSIFIER_WALLET_TIMEOUT_S = 1.0
+CLASSIFIER_RAW_LIMIT = 200
+
 
 class ProxyApp:
     def __init__(self, config: RouterConfig, store: TokenStore | None = None,
@@ -30,11 +35,42 @@ class ProxyApp:
         directory = log_dir or self._default_log_dir()
         directory.mkdir(parents=True, exist_ok=True)
         self.requests = RequestLog(directory / "requests.jsonl")
+        self._classifier_meta: dict = {}
         self.classifier = Classifier(
             model_fn=self._classifier_model_fn,
             log_fn=ClassificationLog(directory / "classifications.jsonl"),
+            meta_fn=lambda: dict(self._classifier_meta),
         )
         self.router = Router(config, self.classifier)
+        # Live subscription catalogs (TTL disk cache); used to resolve effort.
+        self.catalogs: dict[str, list[str]] = {}
+        try:
+            from .catalog import ensure_catalogs
+            self.catalogs = ensure_catalogs(self.store)
+        except Exception:  # noqa: BLE001 — catalogs are best-effort
+            self.catalogs = {}
+        # Proxy-wide default effort (agent sessions override via TerminalAgent).
+        from .models import DEFAULT_EFFORT
+        self.effort = DEFAULT_EFFORT
+
+    def resolve_outbound_model(self, provider: str, model: str,
+                               effort: str | None = None) -> str:
+        """Apply effort level to a family/id for the outbound UID."""
+        from .models import DEFAULT_EFFORT, family_id, resolve_model_uid
+
+        level = effort if effort is not None else self.effort
+        catalog = self.catalogs.get(provider)
+        return resolve_model_uid(family_id(model) or model, level or DEFAULT_EFFORT,
+                                 catalog)
+
+    def refresh_catalogs(self, *, force: bool = False) -> dict[str, list[str]]:
+        from .catalog import ensure_catalogs
+
+        try:
+            self.catalogs = ensure_catalogs(self.store, force=force)
+        except Exception:  # noqa: BLE001
+            pass
+        return self.catalogs
 
     def _default_log_dir(self) -> Path:
         if self.config.log_dir:
@@ -57,7 +93,8 @@ class ProxyApp:
                 print(f"[{tier}] {ready[0]['provider']}/{ready[0]['model']}: ready{extra}")
             else:
                 reasons = "; ".join(
-                    f"{c['provider']}: {c['transport']}" for c in entry["candidates"])
+                    f"{c['provider']}: {c['transport']}" for c in entry["candidates"]
+                ) or "no candidates configured"
                 print(f"[{tier}] disabled ({reasons})")
         if self.config.require_all_tiers:
             missing = {t: e for t, e in status.items() if not e["ok"]}
@@ -65,8 +102,10 @@ class ProxyApp:
                 logins = sorted({c["provider"] for e in missing.values()
                                  for c in e["candidates"] if c["transport"] == "no-auth"})
                 details = "; ".join(
-                    f"{tier} tier (" + ", ".join(
-                        f"{c['provider']}: {c['transport']}" for c in e["candidates"]) + ")"
+                    f"{tier} tier (" + (
+                        ", ".join(f"{c['provider']}: {c['transport']}" for c in e["candidates"])
+                        or "no candidates configured"
+                    ) + ")"
                     for tier, e in missing.items())
                 hint = ("; log in with " + ", ".join(f"`monti login {p}`" for p in logins)
                         if logins else "")
@@ -94,11 +133,11 @@ class ProxyApp:
 
     # -- classifier model ---------------------------------------------
     def _classifier_wallets(self) -> list:
-        """Candidate wallets for classification, free-first.
+        """Candidate wallets for the free/fast orchestrator.
 
-        The configured pool leads (Muse contributor tier = near-free quota,
-        then high-quota flash wallets); everyday-tier wallets back it up so
-        a cooled-down classifier never blocks routing.
+        Configured pool leads (GLM flash on Coding Plan quota first, then
+        Muse contributor, then highspeed); everyday-tier wallets back it up
+        so a cooled-down classifier never blocks routing.
         """
         seen: set[tuple[str, str]] = set()
         wallets = []
@@ -110,36 +149,88 @@ class ProxyApp:
                 seen.add(key)
         return wallets
 
-    def _classifier_model_fn(self, excerpt: str):
-        from .classifier import PROMPT
+    def _collect_with_timeout(self, runner):
+        """Run a transport collector under the per-wallet classifier timeout."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(lambda: list(runner.run()))
+            try:
+                return future.result(timeout=CLASSIFIER_WALLET_TIMEOUT_S)
+            except concurrent.futures.TimeoutError as exc:
+                raise TimeoutError(
+                    f"classifier wallet exceeded {CLASSIFIER_WALLET_TIMEOUT_S}s"
+                ) from exc
 
+    def _classifier_model_fn(self, excerpt: str):
+        from .classifier import PROMPT, parse_verdict
+
+        self._classifier_meta = {}
         candidates = [w for w in self._classifier_wallets()
                       if self.available(w.provider)]
         last_error: Exception | None = None
+        last_text: str | None = None
+        last_wallet: str | None = None
+        errors: list[str] = []
         for candidate in candidates:
+            if not self.available(candidate.provider):
+                continue
+            wallet = f"{candidate.provider}/{candidate.model}"
             request = ChatRequest(
-                messages=[{"role": "user", "content": f"{PROMPT}\n\nTask:\n{excerpt}"}],
+                messages=[{"role": "user",
+                           "content": f"{PROMPT}\n\nRequest:\n{excerpt}"}],
                 model=candidate.model, stream=False, max_tokens=16, temperature=0,
             )
             try:
                 transport, reopen = self.gateway.chat(candidate.provider, request)
-            except (RouterError, OSError):
+            except (RouterError, OSError) as exc:
+                if quota_exhausted(exc):
+                    self.gateway.mark_cooldown(candidate.provider)
+                last_error = exc
+                errors.append(f"{wallet}: {exc}")
                 continue
             try:
-                chunks = list(transport.run())
+                chunks = self._collect_with_timeout(transport)
             except HttpStatusError as exc:
                 if exc.status != 401:
+                    if quota_exhausted(exc):
+                        self.gateway.mark_cooldown(candidate.provider)
                     last_error = exc
+                    errors.append(f"{wallet}: HTTP {exc.status}")
                     continue
                 try:
-                    chunks = list(reopen().run())
-                except (HttpStatusError, RouterError, OSError) as retry_exc:
+                    chunks = self._collect_with_timeout(reopen())
+                except (HttpStatusError, RouterError, OSError, TimeoutError) as retry_exc:
+                    if quota_exhausted(retry_exc):
+                        self.gateway.mark_cooldown(candidate.provider)
                     last_error = retry_exc
+                    errors.append(f"{wallet}: {retry_exc}")
                     continue
-            except (RouterError, OSError) as exc:
+            except (RouterError, OSError, TimeoutError) as exc:
+                if quota_exhausted(exc):
+                    self.gateway.mark_cooldown(candidate.provider)
                 last_error = exc
+                errors.append(f"{wallet}: {exc}")
                 continue
-            return "".join(c.text for c in chunks if c.kind == "delta")
+            text = "".join(c.text for c in chunks if c.kind == "delta")
+            last_wallet = wallet
+            last_text = text
+            if parse_verdict(text):
+                self._classifier_meta = {
+                    "wallet": wallet,
+                    "raw": (text or "")[:CLASSIFIER_RAW_LIMIT],
+                }
+                return text
+            errors.append(f"{wallet}: unparseable")
+        if last_text is not None:
+            self._classifier_meta = {
+                "wallet": last_wallet,
+                "raw": (last_text or "")[:CLASSIFIER_RAW_LIMIT],
+                "error": "; ".join(errors[-3:]) if errors else "unparseable",
+            }
+            return last_text
+        self._classifier_meta = {
+            "error": "; ".join(errors[-3:]) if errors else (
+                str(last_error) if last_error else "no usable wallet"),
+        }
         # Classifier unreachable: heuristic fallback covers the request, but
         # surface the failure when nothing was even available.
         if not candidates:
@@ -179,14 +270,25 @@ class ProxyApp:
             return True, None
         return False, None
 
-    def _request_for(self, body: dict, model: str, stream: bool) -> ChatRequest:
+    def _request_for(self, body: dict, model: str, stream: bool,
+                     *, provider: str | None = None) -> ChatRequest:
+        from .models import supports_effort
+
+        outbound = model
+        effort = None
+        if provider:
+            outbound = self.resolve_outbound_model(provider, model)
+            if supports_effort(provider, model, self.catalogs.get(provider)):
+                effort = body.get("reasoning_effort") or self.effort
         return ChatRequest(
-            messages=body.get("messages", []), model=model, stream=stream,
+            messages=body.get("messages", []), model=outbound, stream=stream,
             temperature=body.get("temperature"), max_tokens=body.get("max_tokens"),
             tools=body.get("tools"), tool_choice=body.get("tool_choice"),
+            effort=effort,
         )
 
-    def chat_completion(self, body: dict, headers: dict[str, str]) -> dict:
+    def chat_completion(self, body: dict, headers: dict[str, str],
+                        on_route=None) -> dict:
         """Non-streaming completion; raises RouterError/HttpStatusError."""
         started = time.time()
         model = body.get("model", "router-auto")
@@ -208,7 +310,9 @@ class ProxyApp:
                 continue
             try:
                 chunks = self._collect(
-                    self._request_for(body, candidate.model, False), candidate.provider)
+                    self._request_for(body, candidate.model, False,
+                                      provider=candidate.provider),
+                    candidate.provider)
             except (RouterError, HttpStatusError, OSError) as exc:
                 last_error = exc
                 attempts_log.append({"tier": tier_name, "provider": candidate.provider,
@@ -230,6 +334,13 @@ class ProxyApp:
                 raise last_error
             raise NoSubscriptionAuth("no tier has a usable candidate")
         tier_name, candidate = used
+        if on_route is not None:
+            on_route({
+                "X-Router-Tier": tier_name,
+                "X-Router-Provider": candidate.provider,
+                "X-Router-Model": candidate.model,
+                "X-Router-Verdict": verdict.verdict,
+            })
         if attempts_log:
             record.update({"tier": tier_name, "provider": candidate.provider,
                            "provider_model": candidate.model, "attempts": attempts_log})
@@ -267,12 +378,16 @@ class ProxyApp:
                                  "total_tokens": usage.get("total_tokens", 0)}
         return response
 
-    def chat_completion_stream(self, body: dict, headers: dict[str, str], emit):
+    def chat_completion_stream(self, body: dict, headers: dict[str, str], emit,
+                               on_route=None):
         """Streaming completion; emit(bytes) sends SSE payload; raises on setup errors."""
         started = time.time()
         model = body.get("model", "router-auto")
         header_mode = _header(headers, "x-router-mode")
         session = _header(headers, "x-router-session")
+        stream_options = body.get("stream_options")
+        include_usage = bool(isinstance(stream_options, dict)
+                             and stream_options.get("include_usage"))
         route, verdict = self.router.route(
             body.get("messages", []), model, header_mode, session,
             available=self.available)
@@ -283,6 +398,8 @@ class ProxyApp:
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         emitted = False
+        role_sent = False
+        usage: dict[str, int] = {}
 
         def chunk(delta: dict | None, finish: str | None = None) -> bytes:
             payload = {"id": completion_id, "object": "chat.completion.chunk",
@@ -291,20 +408,37 @@ class ProxyApp:
                                     "finish_reason": finish}]}
             return f"data: {json.dumps(payload)}\n\n".encode()
 
-        def relay(transport, reopen) -> None:
-            nonlocal emitted
+        def relay(tier_name: str, candidate, transport, reopen) -> None:
+            nonlocal emitted, role_sent
+
+            def ensure_started() -> None:
+                nonlocal role_sent
+                if not role_sent:
+                    role_sent = True
+                    if on_route is not None:
+                        on_route({
+                            "X-Router-Tier": tier_name,
+                            "X-Router-Provider": candidate.provider,
+                            "X-Router-Model": candidate.model,
+                            "X-Router-Verdict": verdict.verdict,
+                        })
+                    emit(chunk({"role": "assistant"}))
 
             def send(event) -> None:
-                nonlocal emitted
+                nonlocal emitted, usage
                 if event.kind == "delta" and event.text:
+                    ensure_started()
                     emitted = True
                     emit(chunk({"content": event.text}))
                 elif event.kind == "tool_call":
+                    ensure_started()
                     emitted = True
                     emit(chunk({"tool_calls": [event.tool_call]}))
                 elif event.kind == "finish":
+                    ensure_started()
                     emit(chunk(None, event.finish_reason))
                 elif event.kind == "usage":
+                    usage = event.usage
                     record["usage"] = event.usage
 
             stream = transport.run()
@@ -326,15 +460,15 @@ class ProxyApp:
         used = None
         last_error: Exception | None = None
         try:
-            emit(chunk({"role": "assistant"}))
             for tier_name, candidate, _index in self._attempt_plan(route):
                 if candidate.provider in dead or not self.available(candidate.provider):
                     continue
                 try:
                     transport, reopen = self.gateway.chat(
                         candidate.provider,
-                        self._request_for(body, candidate.model, True))
-                    relay(transport, reopen)
+                        self._request_for(body, candidate.model, True,
+                                          provider=candidate.provider))
+                    relay(tier_name, candidate, transport, reopen)
                 except (RouterError, HttpStatusError, OSError) as exc:
                     last_error = exc
                     # Only switch wallets while nothing has reached the client.
@@ -354,6 +488,27 @@ class ProxyApp:
                 if last_error is not None:
                     raise last_error
                 raise NoSubscriptionAuth("no tier has a usable candidate")
+            if not role_sent:
+                tier_name, candidate = used
+                if on_route is not None:
+                    on_route({
+                        "X-Router-Tier": tier_name,
+                        "X-Router-Provider": candidate.provider,
+                        "X-Router-Model": candidate.model,
+                        "X-Router-Verdict": verdict.verdict,
+                    })
+                emit(chunk({"role": "assistant"}))
+            if include_usage and usage:
+                usage_payload = {
+                    "id": completion_id, "object": "chat.completion.chunk",
+                    "created": created, "model": model, "choices": [],
+                    "usage": {
+                        "prompt_tokens": usage.get("prompt_tokens", 0),
+                        "completion_tokens": usage.get("completion_tokens", 0),
+                        "total_tokens": usage.get("total_tokens", 0),
+                    },
+                }
+                emit(f"data: {json.dumps(usage_payload)}\n\n".encode())
             emit(b"data: [DONE]\n\n")
         except (RouterError, HttpStatusError, OSError) as exc:
             record.update({"ok": False, "attempts": attempts_log,
@@ -374,6 +529,15 @@ class ProxyApp:
             {"id": name, "object": "model", "created": 0, "owned_by": "model-router"}
             for name in VIRTUAL_MODELS
         ]}
+
+    def model_info(self, model_id: str) -> dict | None:
+        if model_id in VIRTUAL_MODELS:
+            return {"id": model_id, "object": "model", "created": 0,
+                    "owned_by": "model-router"}
+        return None
+
+    def health(self) -> dict:
+        return {"status": "ok", "tiers": self.gateway.tier_status()}
 
 
 def _header(headers: dict[str, str], name: str) -> str | None:
@@ -408,17 +572,29 @@ def make_handler(app: ProxyApp):
         def log_message(self, *args):  # noqa: ANN002, ANN003
             pass
 
-        def _send_json(self, status: int, payload: dict) -> None:
+        def _send_json(self, status: int, payload: dict,
+                       extra_headers: dict[str, str] | None = None) -> None:
             raw = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(raw)
 
         def do_GET(self):  # noqa: N802
-            if self.path.split("?")[0] == "/v1/models":
+            path = self.path.split("?")[0]
+            if path == "/v1/models":
                 self._send_json(200, app.models())
+            elif path.startswith("/v1/models/"):
+                info = app.model_info(path[len("/v1/models/"):])
+                if info is not None:
+                    self._send_json(200, info)
+                else:
+                    self._send_json(404, {"error": {"message": "model not found"}})
+            elif path in ("/health", "/healthz"):
+                self._send_json(200, app.health())
             else:
                 self._send_json(404, {"error": {"message": "not found"}})
 
@@ -428,34 +604,55 @@ def make_handler(app: ProxyApp):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("negative Content-Length")
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             except Exception as exc:
                 self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})
                 return
-            if not isinstance(body.get("model"), str) or not isinstance(
+            if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not isinstance(
                     body.get("messages"), list):
                 self._send_json(400, {"error": {
                     "message": "request needs model (string) + messages (array)"}})
                 return
             headers = {k: v for k, v in self.headers.items()}
+            route_headers: dict[str, str] = {}
             if body.get("stream"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
+                headers_sent = False
+
+                def emit(data: bytes) -> None:
+                    nonlocal headers_sent
+                    if not headers_sent:
+                        headers_sent = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "keep-alive")
+                        for key, value in route_headers.items():
+                            self.send_header(key, value)
+                        self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+
                 try:
-                    app.chat_completion_stream(body, headers, self.wfile.write)
+                    app.chat_completion_stream(body, headers, emit,
+                                               on_route=route_headers.update)
                 except Exception as exc:  # noqa: BLE001
                     status, payload = error_payload(exc)
-                    raw = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode()
-                    try:
-                        self.wfile.write(raw)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                    if not headers_sent:
+                        self._send_json(status, payload)
+                    else:
+                        raw = f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n".encode()
+                        try:
+                            self.wfile.write(raw)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
                 return
             try:
-                self._send_json(200, app.chat_completion(body, headers))
+                response = app.chat_completion(body, headers,
+                                               on_route=route_headers.update)
+                self._send_json(200, response, extra_headers=route_headers)
             except Exception as exc:  # noqa: BLE001
                 status, payload = error_payload(exc)
                 self._send_json(status, payload)
