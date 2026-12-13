@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Input, Label, OptionList, Static
+from textual.widgets import Button, Footer, Input, Label, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
-from ..agent import TerminalAgent
+from ..agent import TerminalAgent, TurnCancelled
 from ..config import TIERS
 from ..errors import RouterError
 from ..http import HttpStatusError
 from ..proxy import ProxyApp
+from .blocks import format_diff_rich
+from .cat import CAT_SLEEP_AFTER_S, CatState
 from .theme import MONTI_CSS
-from .widgets import Composer, RightRail, Transcript, TranscriptBlock
+from .widgets import AssistantBlock, Composer, RightRail, Transcript, TranscriptBlock
 
 
 class ApproveScreen(ModalScreen[object]):
@@ -60,7 +63,11 @@ class ApproveScreen(ModalScreen[object]):
         with Vertical(id="approve-box"):
             title = f"Allow {self.perm_action}?" if self.perm_action else "Allow this action?"
             yield Label(title)
-            yield Static(self.message[:2000], id="approve-body")
+            body = self.message[:2400]
+            if "\n@@ " in body or "\n--- a/" in body:
+                yield Static(format_diff_rich(body), id="approve-body")
+            else:
+                yield Static(body, id="approve-body", markup=False)
             if self.widenable:
                 yield Label("Scope (edit to widen for this session)")
                 yield Input(value=self.target, id="approve-scope")
@@ -83,6 +90,72 @@ class ApproveScreen(ModalScreen[object]):
             self.dismiss(("deny", None))
         else:
             self.dismiss((kind, self._scope()))
+
+
+class AskUserScreen(ModalScreen[str]):
+    """Modal prompt for the model's `ask_user` clarifying question tool."""
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    CSS = """
+    AskUserScreen {
+        align: center middle;
+    }
+    #ask-box {
+        width: 72;
+        max-width: 92%;
+        height: auto;
+        max-height: 80%;
+        background: #1e2228;
+        border: solid #5ec4b0;
+        padding: 1 2;
+    }
+    #ask-title {
+        color: #5ec4b0;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #ask-options {
+        height: auto;
+        max-height: 12;
+        background: #14171c;
+        border: solid #2a3038;
+        margin-bottom: 1;
+    }
+    #ask-input {
+        border: solid #3d9e8c;
+    }
+    """
+
+    def __init__(self, question: str, options: list[str] | None = None) -> None:
+        super().__init__()
+        self._question = question
+        self._options = list(options or [])
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ask-box"):
+            yield Label(self._question, id="ask-title")
+            if self._options:
+                yield OptionList(
+                    *(Option(opt, id=opt) for opt in self._options),
+                    id="ask-options",
+                )
+            yield Input(placeholder="Or type a custom answer and press Enter…", id="ask-input")
+
+    def on_mount(self) -> None:
+        if self._options:
+            self.query_one("#ask-options", OptionList).focus()
+        else:
+            self.query_one("#ask-input", Input).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(str(event.option.id or ""))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
+
+    def action_cancel(self) -> None:
+        self.dismiss("")
 
 
 class SelectScreen(ModalScreen[str | None]):
@@ -273,6 +346,15 @@ class AgentBridge:
             self._approve_event.wait(timeout=600)
             return self._approve_result
 
+    def ask_user(self, question: str, options: list[str] | None = None) -> str:
+        with self._approve_lock:
+            self._approve_event.clear()
+            self._approve_result = ""
+            self.app.call_from_thread(
+                self.app._request_user_question, question, list(options or []))
+            self._approve_event.wait(timeout=600)
+            return str(self._approve_result or "")
+
 
 class MontiApp(App):
     """Interactive Monti session."""
@@ -282,6 +364,7 @@ class MontiApp(App):
     BINDINGS = [
         ("ctrl+c", "interrupt", "Interrupt"),
         ("ctrl+d", "quit", "Quit"),
+        ("shift+tab", "toggle_plan", "Plan mode"),
         ("ctrl+shift+right", "rotate_wallet", "Next wallet"),
         ("ctrl+shift+left", "rotate_wallet_prev", "Prev wallet"),
     ]
@@ -294,10 +377,17 @@ class MontiApp(App):
         self.agent.view = self.bridge
         self._busy = False
         self._recent_tools: list[str] = []
-        self._assistant_block: TranscriptBlock | None = None
+        self._assistant_block: AssistantBlock | TranscriptBlock | None = None
         self.bridge._assistant = None
         self._slash_matches: list[tuple[str, str]] = []
+        self._popup_mode: str = "slash"  # "slash" | "file"
+        self._at_start: int = 0
         self._suppress_slash_for: str | None = None
+        self._cat_state: CatState = "standing"
+        self._cat_tick: int = 0
+        self._cat_sleep_subtick: int = 0
+        self._last_activity: float = time.monotonic()
+        self._cat_sleep_after: float = CAT_SLEEP_AFTER_S
 
     def compose(self) -> ComposeResult:
         with Vertical(id="root"):
@@ -311,9 +401,10 @@ class MontiApp(App):
 
     def on_mount(self) -> None:
         rail = self.query_one(RightRail)
-        rail.set_mode(self.agent.mode)
-        rail.set_effort(getattr(self.agent, "effort", "medium"))
+        rail.set_mode(self.agent.mode, plan_mode=self.agent.plan_mode)
+        rail.set_cat("standing", 0)
         self._refresh_wallet_preview()
+        self._sync_context_rail()
         # Best-effort catalog refresh so /models sees live families.
         try:
             self.agent._ensure_catalogs()
@@ -322,8 +413,46 @@ class MontiApp(App):
         transcript = self.query_one(Transcript)
         transcript.add_system(
             f"Monti · {self.agent.workspace}\n"
-            "Type a message. /help · Ctrl+Shift+←/→ rotates wallets · Ctrl-D quits.")
+            "Type a message. /help · @file · Shift+Tab plan · Ctrl+Shift+←/→ wallets · Ctrl-C cancel · Ctrl-D quit.\n"
+            + self.agent.automation_status())
+        self.set_interval(0.11, self._tick_cat)
         self.query_one(Composer).focus()
+
+    def _sync_context_rail(self) -> None:
+        _, _, label = self.agent.context_summary()
+        self.query_one(RightRail).set_context(label)
+
+    def _set_cat(self, state: CatState, *, reset_tick: bool = False) -> None:
+        if state != self._cat_state or reset_tick:
+            self._cat_state = state
+            self._cat_tick = 0
+            self._cat_sleep_subtick = 0
+        self.query_one(RightRail).set_cat(self._cat_state, self._cat_tick)
+
+    def _touch_activity(self) -> None:
+        self._last_activity = time.monotonic()
+        if not self._busy and self._cat_state != "standing":
+            self._set_cat("standing", reset_tick=True)
+
+    def _tick_cat(self) -> None:
+        if self._busy:
+            if self._cat_state != "thinking":
+                self._set_cat("thinking", reset_tick=True)
+            else:
+                self._cat_tick += 1
+                self.query_one(RightRail).set_cat("thinking", self._cat_tick)
+            return
+        idle = time.monotonic() - self._last_activity
+        if idle >= self._cat_sleep_after:
+            if self._cat_state != "sleeping":
+                self._set_cat("sleeping", reset_tick=True)
+            else:
+                self._cat_sleep_subtick += 1
+                if self._cat_sleep_subtick % 4 == 0:
+                    self._cat_tick += 1
+                    self.query_one(RightRail).set_cat("sleeping", self._cat_tick)
+        elif self._cat_state != "standing":
+            self._set_cat("standing", reset_tick=True)
 
     def _wallet_tier(self) -> str:
         """Tier used when seeding last-route after a wallet rotate."""
@@ -469,6 +598,21 @@ class MontiApp(App):
             done,
         )
 
+    def _request_user_question(self, question: str, options: list[str]) -> None:
+        def done(answer: str | None) -> None:
+            self.bridge._approve_result = answer or ""
+            self.bridge._approve_event.set()
+
+        self.push_screen(AskUserScreen(question, options), done)
+
+    def _popup_active(self) -> bool:
+        if not self._slash_matches:
+            return False
+        try:
+            return bool(self.query_one("#slash-menu", OptionList).display)
+        except Exception:
+            return False
+
     def _hide_slash_menu(self) -> None:
         self._slash_matches = []
         menu = self.query_one("#slash-menu", OptionList)
@@ -476,19 +620,41 @@ class MontiApp(App):
         menu.display = False
 
     def _update_slash_menu(self, text: str) -> None:
-        from .blocks import match_slash_commands
+        from .blocks import extract_at_token, match_slash_commands, match_workspace_files
 
-        matches = match_slash_commands(text)
         menu = self.query_one("#slash-menu", OptionList)
-        if not matches:
-            self._hide_slash_menu()
-            return
-        self._slash_matches = matches
-        menu.clear_options()
-        for cmd, desc in matches:
-            menu.add_option(Option(f"{cmd:<14} {desc}", id=cmd))
-        menu.highlighted = 0
-        menu.display = True
+        # 1) Slash command completion at start of single-line input.
+        if text.startswith("/") and "\n" not in text:
+            extras = [
+                (cmd.name, f"{cmd.description} (custom)")
+                for cmd in getattr(self.agent, "custom_commands", {}).values()
+            ]
+            matches = match_slash_commands(text, extra_commands=extras)
+            if matches:
+                self._popup_mode = "slash"
+                self._slash_matches = matches
+                menu.clear_options()
+                for cmd, desc in matches:
+                    menu.add_option(Option(f"{cmd:<14} {desc}", id=cmd))
+                menu.highlighted = 0
+                menu.display = True
+                return
+        # 2) @file path completion anywhere in composer.
+        at_hit = extract_at_token(text)
+        if at_hit is not None:
+            start_idx, needle = at_hit
+            files = match_workspace_files(self.agent.workspace, needle)
+            if files:
+                self._popup_mode = "file"
+                self._at_start = start_idx
+                self._slash_matches = [(f, "workspace file") for f in files]
+                menu.clear_options()
+                for rel in files:
+                    menu.add_option(Option(f"@{rel}", id=rel))
+                menu.highlighted = 0
+                menu.display = True
+                return
+        self._hide_slash_menu()
 
     def _highlighted_slash_command(self) -> str | None:
         if not self._slash_matches:
@@ -499,11 +665,20 @@ class MontiApp(App):
             return self._slash_matches[0][0]
         return self._slash_matches[idx][0]
 
-    def _apply_slash_completion(self, cmd: str, *, execute: bool) -> None:
+    def _apply_slash_completion(self, item: str, *, execute: bool) -> None:
         composer = self.query_one(Composer)
+        mode = self._popup_mode
         self._hide_slash_menu()
-        if cmd == "/allow" or not execute:
-            filled = f"{cmd} " if cmd == "/allow" else cmd
+        if mode == "file":
+            prefix = composer.value[: self._at_start]
+            filled = f"{prefix}@{item} "
+            self._suppress_slash_for = filled
+            composer.value = filled
+            composer.cursor_position = len(filled)
+            composer.focus()
+            return
+        if item == "/allow" or not execute:
+            filled = f"{item} " if item == "/allow" else item
             self._suppress_slash_for = filled
             composer.value = filled
             composer.cursor_position = len(filled)
@@ -513,80 +688,83 @@ class MontiApp(App):
         composer.value = ""
         composer.pending_paste = False
         if not self._busy:
-            self._handle_slash(cmd)
+            self._handle_slash(item)
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id != "composer":
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "composer":
             return
+        self._touch_activity()
+        val = event.text_area.text
         if self._suppress_slash_for is not None:
-            if event.value == self._suppress_slash_for:
+            if val == self._suppress_slash_for:
                 self._suppress_slash_for = None
                 return
             self._suppress_slash_for = None
-        self._update_slash_menu(event.value)
+        self._update_slash_menu(val)
 
-    def on_key(self, event: Key) -> None:
-        if not self._slash_matches:
-            return
-        composer = self.query_one(Composer)
-        if not composer.has_focus:
-            return
+    def _handle_popup_key(self, event: Key) -> bool:
+        """Handle navigation/selection while the slash or @file popup is open."""
+        if not self._popup_active():
+            return False
         menu = self.query_one("#slash-menu", OptionList)
-        if not menu.display:
-            return
         if event.key == "down":
             event.stop()
             event.prevent_default()
             menu.action_cursor_down()
-        elif event.key == "up":
+            return True
+        if event.key == "up":
             event.stop()
             event.prevent_default()
             menu.action_cursor_up()
-        elif event.key == "tab":
-            cmd = self._highlighted_slash_command()
-            if cmd:
+            return True
+        if event.key == "tab":
+            item = self._highlighted_slash_command()
+            if item:
                 event.stop()
                 event.prevent_default()
-                self._apply_slash_completion(cmd, execute=False)
-        elif event.key == "escape":
+                self._apply_slash_completion(item, execute=False)
+                return True
+        if event.key == "escape":
             event.stop()
             event.prevent_default()
             self._hide_slash_menu()
-        elif event.key == "enter":
-            cmd = self._highlighted_slash_command()
-            if cmd:
+            return True
+        if event.key == "enter":
+            item = self._highlighted_slash_command()
+            if item:
                 event.stop()
                 event.prevent_default()
-                self._apply_slash_completion(cmd, execute=True)
+                self._apply_slash_completion(item, execute=True)
+                return True
+        return False
+
+    def on_key(self, event: Key) -> None:
+        self._touch_activity()
+        composer = self.query_one(Composer)
+        if composer.has_focus:
+            self._handle_popup_key(event)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id != "slash-menu":
             return
-        cmd = event.option.id
-        if cmd:
-            self._apply_slash_completion(str(cmd), execute=True)
+        item = event.option.id
+        if item:
+            self._apply_slash_completion(str(item), execute=True)
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
-        composer = self.query_one(Composer)
-        self._hide_slash_menu()
-        text = event.value.strip()
-        pasted = composer.pending_paste
-        composer.pending_paste = False
-        composer.value = ""
-        if not text or self._busy:
-            return
-        if text.startswith("/"):
-            self._handle_slash(text)
-            return
+    def _start_turn(self, text: str, *, pasted: bool = False) -> None:
         transcript = self.query_one(Transcript)
         transcript.add_user(text, pasted=pasted)
         self._busy = True
+        self._set_cat("thinking", reset_tick=True)
         prompt = text
 
         def work() -> None:
             worker = get_current_worker()
             try:
                 self.agent.turn(prompt)
+            except TurnCancelled:
+                self.call_from_thread(
+                    self.query_one(Transcript).add_system, "Turn cancelled.")
             except (RouterError, HttpStatusError, OSError, ValueError) as exc:
                 if not worker.is_cancelled:
                     self.bridge.on_error(str(exc))
@@ -595,11 +773,30 @@ class MontiApp(App):
 
         self.run_worker(work, exclusive=True, thread=True)
 
+    def on_composer_submitted(self, event: Composer.Submitted) -> None:
+        composer = self.query_one(Composer)
+        self._hide_slash_menu()
+        self._touch_activity()
+        text = event.value.strip()
+        pasted = composer.pending_paste
+        composer.pending_paste = False
+        composer.value = ""
+        if not text or self._busy:
+            return
+        composer.push_history(text)
+        if text.startswith("/"):
+            self._handle_slash(text)
+            return
+        self._start_turn(text, pasted=pasted)
+
     def _turn_done(self) -> None:
         self._busy = False
         self._assistant_block = None
         self.bridge._assistant = None
+        self._last_activity = time.monotonic()
+        self._set_cat("standing", reset_tick=True)
         self._refresh_wallet_preview()
+        self._sync_context_rail()
         self.query_one(Composer).focus()
 
     def _handle_slash(self, prompt: str) -> None:
@@ -614,21 +811,32 @@ class MontiApp(App):
             transcript.add_system(
                 "/mode [auto|everyday|moderate|high|very-high|…]\n"
                 "/models [N|name]  (wallet-agnostic; auto-picks subscription)\n"
-                "/model  [N|name]\n"
                 "/effort [low|medium|high|max]  (default medium)\n"
                 "/wallet [N|name|next|prev]  (Ctrl+Shift+←/→)\n"
+                "/plan [on|off]    (Shift+Tab toggles read-only Plan mode)\n"
+                "/compact          (summarize older turns to free context)\n"
+                "/undo             (rewind last turn & restore edited files)\n"
+                "/sessions [id]    (resume saved sessions)\n"
+                "/mcp              (show connected MCP servers & tools)\n"
+                "/trust            (approve current workspace hooks & MCP config)\n"
                 "/permissions  /allow action(target)\n"
-                "/status  /clear  /plain note: use monti --plain for classic REPL\n"
-                "/exit")
+                "/status  /clear  /exit  (Shift+Enter newline · @file · Ctrl-C cancel)")
+            return
+        if command == "/trust":
+            try:
+                transcript.add_system(self.agent.trust_workspace())
+            except (OSError, ValueError) as exc:
+                transcript.add_error(str(exc))
             return
         if command == "/permissions":
-            transcript.add_system(self.agent.permissions.summary())
+            transcript.add_system(
+                self.agent.permissions.summary() + "\n" + self.agent.automation_status())
             return
         if command == "/allow":
             if not argument:
                 transcript.add_error(
                     "Usage: /allow read_file(/path) | write_file(/path) | "
-                    "read_url(host) | command(prefix)")
+                    "read_url(host) | command(prefix) | mcp(server:tool)")
                 return
             try:
                 from ..permissions import parse_rule
@@ -642,9 +850,49 @@ class MontiApp(App):
             self.agent.clear()
             self._recent_tools.clear()
             rail.set_tools([])
+            self._sync_context_rail()
             for child in list(transcript.children):
                 child.remove()
             transcript.add_system("Conversation cleared.")
+            return
+        if command == "/plan":
+            arg = argument.strip().lower()
+            on = None if not arg else arg in ("on", "1", "true", "yes")
+            note = self.agent.toggle_plan_mode(on)
+            rail.set_mode(self.agent.mode, plan_mode=self.agent.plan_mode)
+            transcript.add_system(note)
+            return
+        if command == "/compact":
+            note = self.agent.compact(use_model=True)
+            self._sync_context_rail()
+            transcript.add_system(note)
+            return
+        if command in ("/undo", "/rewind"):
+            try:
+                note = self.agent.undo_last_turn()
+            except ValueError as exc:
+                transcript.add_error(str(exc))
+                return
+            self._sync_context_rail()
+            transcript.add_system(note)
+            return
+        if command == "/sessions":
+            if argument:
+                try:
+                    note = self.agent.resume_session(argument)
+                except ValueError as exc:
+                    transcript.add_error(str(exc))
+                    return
+                rail.set_mode(self.agent.mode, plan_mode=self.agent.plan_mode)
+                self._refresh_wallet_preview()
+                self._sync_context_rail()
+                transcript.add_system(note)
+                return
+            self._open_sessions_picker()
+            return
+        if command == "/mcp":
+            transcript.add_system(
+                self.agent.automation_status() + "\n" + self.agent.mcp.summary())
             return
         if command == "/wallet":
             # Bare /wallet opens the scrollable picker; next/prev/name stay inline.
@@ -706,13 +954,20 @@ class MontiApp(App):
             transcript.add_system(note)
             return
         if command == "/status":
-            rail.set_mode(self.agent.mode)
+            rail.set_mode(self.agent.mode, plan_mode=self.agent.plan_mode)
             self._refresh_wallet_preview()
+            self._sync_context_rail()
+            _, _, ctx = self.agent.context_summary()
             transcript.add_system(
-                self.agent.select_mode("") + "\n"
+                f"context: {ctx} · plan: {'on' if self.agent.plan_mode else 'off'}\n"
+                + self.agent.select_mode("") + "\n"
                 + self.agent.select_wallet("") + "\n"
                 + self.agent.select_effort("") + "\n"
                 + self.agent.format_models_menu())
+            return
+        expanded = self.agent.expand_custom_command(command, argument)
+        if expanded is not None:
+            self._start_turn(expanded)
             return
         transcript.add_error("Unknown command. Type /help.")
 
@@ -826,10 +1081,54 @@ class MontiApp(App):
             _apply,
         )
 
+    def _open_sessions_picker(self) -> None:
+        sessions = self.agent.session_store.list_sessions(workspace=self.agent.workspace)
+        if not sessions:
+            sessions = self.agent.session_store.list_sessions(workspace=None)
+        transcript = self.query_one(Transcript)
+        if not sessions:
+            transcript.add_system("No saved sessions yet.")
+            return
+        items = [
+            (s.session_id, f"{s.session_id[:8]} · ({s.turns}t) {s.title}")
+            for s in sessions
+        ]
+
+        def _apply(picked: str | None) -> None:
+            if picked:
+                try:
+                    note = self.agent.resume_session(picked)
+                except ValueError as exc:
+                    transcript.add_error(str(exc))
+                else:
+                    self.query_one(RightRail).set_mode(
+                        self.agent.mode, plan_mode=self.agent.plan_mode)
+                    self._refresh_wallet_preview()
+                    self._sync_context_rail()
+                    transcript.add_system(note)
+            self.query_one(Composer).focus()
+
+        self.push_screen(
+            SelectScreen("Resume session", items, current=self.agent.session,
+                         subtitle="recent saved sessions", searchable=True),
+            _apply,
+        )
+
+    def action_toggle_plan(self) -> None:
+        note = self.agent.toggle_plan_mode()
+        self.query_one(RightRail).set_mode(
+            self.agent.mode, plan_mode=self.agent.plan_mode)
+        self.query_one(Transcript).add_system(note)
+
     def action_interrupt(self) -> None:
         if self._busy:
-            self.query_one(Transcript).add_system(
-                "Interrupt requested — wait for the current model call or deny the approval.")
+            self.agent.cancel()
+            # Unblock any open approval or ask_user modal cleanly.
+            if isinstance(self.screen, (ApproveScreen, AskUserScreen)):
+                self.screen.dismiss(False if isinstance(self.screen, ApproveScreen) else "")
+            self.bridge._approve_result = False
+            self.bridge._approve_event.set()
+            self.query_one(Transcript).add_system("Cancelling current turn…")
         else:
             self.query_one(Transcript).add_system("Use /exit or Ctrl-D to quit.")
 

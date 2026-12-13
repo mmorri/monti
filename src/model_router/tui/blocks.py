@@ -180,16 +180,26 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/effort", "set effort level (low / medium / high / max)"),
     ("/wallet", "choose or rotate subscription wallet"),
     ("/mode", "set routing mode (auto / everyday / moderate / high / very-high)"),
+    ("/plan", "toggle read-only Plan mode (Shift+Tab)"),
+    ("/compact", "summarize older turns to free context"),
+    ("/undo", "rewind last turn & restore edited files"),
+    ("/sessions", "resume a saved session"),
+    ("/mcp", "show connected MCP servers & tools"),
+    ("/trust", "approve this workspace's current hooks & MCP config"),
     ("/permissions", "show active sandbox & permission policy"),
     ("/allow", "grant session permission: action(target)"),
-    ("/status", "show mode, wallet, effort, and ready models"),
+    ("/status", "show mode, wallet, effort, context, and models"),
     ("/clear", "clear conversation history"),
     ("/help", "show commands & shortcuts"),
     ("/exit", "quit Monti"),
 )
 
 
-def match_slash_commands(text: str) -> list[tuple[str, str]]:
+def match_slash_commands(
+    text: str,
+    *,
+    extra_commands: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
     """Return matching (command, description) rows while typing a /command.
 
     Returns empty once the user adds a space (typing arguments) or when the
@@ -198,15 +208,80 @@ def match_slash_commands(text: str) -> list[tuple[str, str]]:
     raw = (text or "")
     if not raw.startswith("/") or any(ch.isspace() for ch in raw):
         return []
+    catalog = list(SLASH_COMMANDS) + list(extra_commands or [])
     needle = raw.lower()
     if needle == "/":
-        return list(SLASH_COMMANDS)
-    prefix = [item for item in SLASH_COMMANDS if item[0].startswith(needle)]
+        return catalog
+    prefix = [item for item in catalog if item[0].startswith(needle)]
     needle_word = needle[1:]
     if len(needle_word) < 2:
         return prefix
     contains = [
-        item for item in SLASH_COMMANDS
+        item for item in catalog
         if item not in prefix and needle_word in item[0][1:]
     ]
     return prefix + contains
+
+
+def extract_at_token(text: str) -> tuple[int, str] | None:
+    """Return `(start_index, needle)` if text ends with an `@path` token."""
+    raw = text or ""
+    if not raw or raw[-1].isspace():
+        return None
+    # Find last whitespace boundary.
+    idx = len(raw) - 1
+    while idx > 0 and not raw[idx - 1].isspace():
+        idx -= 1
+    token = raw[idx:]
+    if not token.startswith("@"):
+        return None
+    return idx, token[1:]
+
+
+def match_workspace_files(workspace, needle: str, *, limit: int = 12) -> list[str]:
+    """Fast prefix/substring match of workspace files for `@file` completion."""
+    import os
+    from pathlib import Path
+
+    root = Path(workspace).resolve()
+    q = (needle or "").strip().lower()
+    skip = {".git", ".aws", ".codex", ".agents", "node_modules", "__pycache__", "venv", ".venv"}
+    hits_prefix: list[str] = []
+    hits_sub: list[str] = []
+    for directory, subdirs, names in os.walk(root, onerror=lambda _e: None):
+        subdirs[:] = sorted(d for d in subdirs if d not in skip and not d.startswith("."))
+        for name in sorted(names):
+            if name.startswith("."):
+                continue
+            rel = (Path(directory) / name).relative_to(root).as_posix()
+            low = rel.lower()
+            if not q or low.startswith(q) or name.lower().startswith(q):
+                hits_prefix.append(rel)
+            elif q in low:
+                hits_sub.append(rel)
+            if len(hits_prefix) >= limit * 2:
+                return hits_prefix[:limit]
+    return (hits_prefix + hits_sub)[:limit]
+
+
+def format_diff_rich(text: str):
+    """Colorize unified diff lines (+ green, - red, @@ teal) into a Rich Text."""
+    from rich.text import Text
+
+    out = Text(no_wrap=False)
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(("+++ ", "--- ")):
+            style = "bold #c5cbd3"
+        elif line.startswith("@@"):
+            style = "bold #5ec4b0"
+        elif line.startswith("+"):
+            style = "#7bd88f"
+        elif line.startswith("-"):
+            style = "#e07a7a"
+        else:
+            style = ""
+        out.append(line, style=style)
+        if i + 1 < len(lines):
+            out.append("\n")
+    return out

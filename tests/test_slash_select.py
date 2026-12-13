@@ -174,7 +174,7 @@ def test_slash_autocomplete_matcher_and_tui(tmp_path):
     from model_router.tui.widgets import Composer
 
     # Pure matcher checks.
-    assert [c for c, _ in match_slash_commands("/m")] == ["/models", "/mode"]
+    assert [c for c, _ in match_slash_commands("/m")] == ["/models", "/mode", "/mcp"]
     assert match_slash_commands("/ef")[0][0] == "/effort"
     assert match_slash_commands("/models haiku") == []
     assert match_slash_commands("hello") == []
@@ -188,12 +188,12 @@ def test_slash_autocomplete_matcher_and_tui(tmp_path):
             composer = tui.query_one(Composer)
             assert not menu.display
 
-            # Typing "/m" shows /models and /mode; Down + Tab completes "/mode".
+            # Typing "/m" shows /models, /mode, /mcp; Down + Tab completes "/mode".
             for ch in "/m":
                 await pilot.press(ch)
             await pilot.pause()
             assert menu.display
-            assert [c for c, _ in tui._slash_matches] == ["/models", "/mode"]
+            assert [c for c, _ in tui._slash_matches] == ["/models", "/mode", "/mcp"]
 
             await pilot.press("down", "tab")
             await pilot.pause()
@@ -233,5 +233,55 @@ def test_slash_autocomplete_matcher_and_tui(tmp_path):
             await pilot.pause()
             assert not menu.display
             assert composer.value == "/"
+
+    asyncio.run(_run())
+
+
+def test_tui_cat_standing_thinking_sleeping(tmp_path):
+    import asyncio
+    import time
+    from textual.widgets import Static
+    from model_router.tui.app import MontiApp
+
+    agent = _agent(tmp_path)
+
+    async def _run():
+        tui = MontiApp(agent, agent.app)
+        tui._cat_sleep_after = 10.0
+        async with tui.run_test(size=(120, 40)) as pilot:
+            cat = tui.query_one("#rail-cat", Static)
+            # Starts standing still as half-block pixel sprite.
+            assert tui._cat_state == "standing"
+            assert "▀" in str(cat.render())
+
+            # Busy -> thinking animation advances colored pixel spans.
+            tui._busy = True
+            tui._tick_cat()
+            await pilot.pause()
+            assert tui._cat_state == "thinking"
+            assert cat.has_class("cat-thinking")
+            t0 = tui._cat_tick
+            tui._tick_cat()
+            await pilot.pause()
+            assert tui._cat_tick >= t0 + 1
+
+            # Turn finishes -> back to standing.
+            tui._turn_done()
+            await pilot.pause()
+            assert tui._cat_state == "standing"
+            assert not cat.has_class("cat-thinking")
+
+            # Idle past threshold -> sleeping.
+            tui._last_activity = time.monotonic() - 20.0
+            tui._tick_cat()
+            await pilot.pause()
+            assert tui._cat_state == "sleeping"
+            assert cat.has_class("cat-sleeping")
+
+            # Typing wakes the cat up immediately to standing.
+            await pilot.press("h")
+            await pilot.pause()
+            assert tui._cat_state == "standing"
+            assert not cat.has_class("cat-sleeping")
 
     asyncio.run(_run())

@@ -48,6 +48,9 @@ Screen {
     border: solid #3d9e8c;
     background: #12151a;
     padding: 0 1;
+    height: auto;
+    min-height: 3;
+    max-height: 8;
 }
 
 #composer:focus {
@@ -63,17 +66,33 @@ Screen {
     background: #14171c;
     padding: 1 1 1 2;
     layout: vertical;
+    overflow-y: auto;
 }
 
 #rail-title {
     color: #5ec4b0;
     text-style: bold;
+    margin-bottom: 0;
+}
+
+#rail-cat {
+    height: 6;
+    width: 22;
     margin-bottom: 1;
 }
 
-#rail-mode, #rail-wallet, #rail-model, #rail-effort, #rail-tools {
+#rail-mode, #rail-wallet, #rail-model, #rail-effort, #rail-context, #rail-tools {
     margin-bottom: 1;
     height: auto;
+}
+
+#rail-mode.rail-plan {
+    color: #c9a227;
+    text-style: bold;
+}
+
+#rail-context {
+    color: #9aa3ad;
 }
 
 #rail-wallet {
