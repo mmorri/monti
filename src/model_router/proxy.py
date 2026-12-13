@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import VIRTUAL_MODELS
 from .classifier import Classifier
-from .config import TIERS, RouterConfig
+from .config import RouterConfig
 from .errors import (NoSubscriptionAuth, ProviderDisabled, ProviderTransportUnavailable,
                      ReloginRequired, RouterError)
 from .gateway import Gateway, quota_exhausted, retryable_failure
@@ -624,10 +624,11 @@ def make_handler(app: ProxyApp):
                     nonlocal headers_sent
                     if not headers_sent:
                         headers_sent = True
+                        self.close_connection = True
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "keep-alive")
+                        self.send_header("Connection", "close")
                         for key, value in route_headers.items():
                             self.send_header(key, value)
                         self.end_headers()

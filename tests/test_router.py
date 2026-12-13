@@ -1,14 +1,12 @@
 """Committed tests for model-router (run: python -m pytest tests/ -q)."""
 
 import base64
-import hashlib
 import json
 import os
 import stat
 import threading
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -413,7 +411,9 @@ def test_empty_tier_degrades_to_lower_rung():
     cfg = RouterConfig()
     router = Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None))
     # high tier fully unavailable -> nearest lower servable rung (moderate).
-    available = lambda provider: provider not in {c.provider for c in cfg.tiers["high"]}
+    def available(provider):
+        return provider not in {c.provider for c in cfg.tiers["high"]}
+
     route, _ = router.route([{"role": "user", "content": "debug this bug"}],
                             "router-auto", available=available)
     assert route.tier == "moderate"
@@ -842,6 +842,35 @@ def test_chat_stream_sse_shape(tmp_path: Path):
     assert "chat.completion.chunk" in text and text.rstrip().endswith("data: [DONE]")
 
 
+def test_streaming_http_response_closes_cleanly():
+    import http.client
+    from http.server import ThreadingHTTPServer
+
+    class FakeApp:
+        def chat_completion_stream(self, _body, _headers, emit, on_route):
+            on_route({"X-Router-Tier": "everyday"})
+            emit(b"data: {\"choices\": []}\n\ndata: [DONE]\n\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(FakeApp()))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = http.client.HTTPConnection(
+        "127.0.0.1", server.server_port, timeout=2)
+    try:
+        connection.request("POST", "/v1/chat/completions", body=json.dumps({
+            "model": "router-auto", "messages": [], "stream": True,
+        }), headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        assert response.status == 200
+        assert response.getheader("Connection") == "close"
+        assert response.read().rstrip().endswith(b"data: [DONE]")
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_chat_hard_routes_very_high(tmp_path: Path):
     app = _app(tmp_path)
     first = app.config.tiers["very_high"][0]
@@ -1012,8 +1041,6 @@ def test_classifier_parsing_and_wallet_order(tmp_path: Path):
 
 
 def test_setup_builds_pools_from_logins_and_catalogs():
-    import yaml
-
     from model_router.config import RouterConfig
     from model_router.onboarding import build_config_dict
 
@@ -1289,7 +1316,6 @@ def test_windsurf_wire_roundtrip_and_request_build():
 
 
 def test_windsurf_frame_decode_tools_usage_finish():
-    import gzip
     import io
 
     from model_router.proto_wire import encode_message, encode_string, \
@@ -1376,7 +1402,6 @@ def test_windsurf_transport_assembles_chunks(monkeypatch):
 def test_windsurf_trailer_error_names_the_model(monkeypatch):
     import io
 
-    from model_router.proto_wire import frame_connect
     from model_router.providers import windsurf as ws
 
     trailer = json.dumps({"error": {"code": "permission_denied",

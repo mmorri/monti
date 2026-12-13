@@ -71,10 +71,11 @@ monti models          # live catalogs + pool status (--all for full catalogs)
 monti                 # interactive TUI session (/help; monti --plain for classic REPL)
 ```
 
-In chat/TUI: `/models` lists every coding family from your logged-in
-subscriptions (wallet-agnostic); `/effort low|medium|high|max` sets the
-effort level (default **medium**, shown on the right rail).
-Catalogs refresh automatically (6h TTL under `~/.config/model-router/catalogs.json`).
+In chat/TUI:
+- **Pickers & autocomplete:** `/models`, `/effort`, `/wallet`, `/mode`, and `/sessions` open scrollable arrow-key pickers; `/` autocompletes commands (including custom `.monti/commands/*.md`) and `@` autocompletes workspace files.
+- **Multiline & control:** `Shift+Enter` / `Ctrl+J` inserts newlines, `↑`/`↓` walks prompt history, `Shift+Tab` (or `/plan`) toggles read-only Plan mode, and `Ctrl-C` cancels active streams and running shell commands.
+- **Long sessions & safety:** context meter on the right rail, automatic + `/compact` summarization, per-turn `/undo` file checkpoints, `0600` session persistence (`monti -c` / `monti --resume`), Anthropic prompt caching, hierarchical `AGENTS.md`/`CLAUDE.md` + `SKILL.md` discovery, `hooks.yaml` pre/post tool hooks, and stdlib MCP servers (`mcp.json` / `/mcp`).
+- Catalogs refresh automatically (6h TTL under `~/.config/model-router/catalogs.json`).
 
 `monti setup` walks you through each provider login (skip what you don't
 have), probes the live catalog of everything connected, and builds the
@@ -86,7 +87,7 @@ hand-editable afterwards.
 
 ```sh
 git clone https://github.com/mmorri/monti && cd monti
-uv venv && uv pip install -e .      # or: python3 -m venv .venv && .venv/bin/pip install -e .
+uv sync --locked                     # install the app and locked development tools
 source .venv/bin/activate           # <- without this, `monti` is not on PATH
 monti login kimi
 ```
@@ -167,6 +168,19 @@ tier readiness.
   network-isolated bubblewrap sandbox when `bwrap` is available; internet
   (`fetch_url`) and host/network shell ask first. Approvals support
   allow-once / allow-session / deny (`/permissions`, `/allow`).
+- Repository-provided `.monti/hooks.yaml` and `.monti/mcp.json` are disabled
+  until explicitly approved with `monti trust --workspace .` or `/trust`.
+  Approval is bound to each file's SHA-256 digest: editing either file revokes
+  trust. User-owned global configuration is loaded normally, and `--yes` does
+  not bypass workspace trust. `/permissions` and `/mcp` show the current state;
+  `monti trust --revoke` removes a saved approval.
+- `/undo` covers Monti's `write_file` and `edit_file` tools, including partial
+  cancelled or failed turns. It refuses to restore files changed later by an
+  external process. Shell commands and hooks can also modify files, but those
+  side effects are not checkpointed.
+- Saved sessions contain full transcripts and tool output under
+  `~/.config/model-router/sessions`, with directory mode 0700 and file mode
+  0600. Avoid saving sensitive tool output on shared machines.
 
 ## Logs
 
@@ -176,14 +190,43 @@ tier readiness.
 - `monti stats` (optionally `--last N`) summarizes request volume, rotations,
   escalations, avg/p95 latency, token totals, and classifier hit rates.
 
+## Routing evaluation
+
+`evaluations/tasks.json` contains 50 difficulty-labeled tasks, including eight
+coding tasks with shell verifiers. Offline scoring makes no provider calls:
+
+```sh
+monti eval --show-errors --min-accuracy 0.70
+```
+
+Compare automatic and pinned routing with live subscriptions:
+
+```sh
+monti eval --execute --mode auto --mode very-high-only \
+  --output evaluations/latest-report.json
+```
+
+Live runs are explicit and isolated in temporary workspaces. They consume
+subscription quota and execute each task's verifier locally. Reports include
+verifier success, route history, latency, tokens, rotations, and escalations.
+Add `--limit N` for a smaller sample; CI never makes live provider calls.
+
 ## Tests
 
 ```sh
-uv run python -m pytest tests/ -q
+uv sync --locked
+uv run ruff check .
+uv run coverage run -m pytest tests/ -q
+uv run coverage report -m
+uv build
 ```
+
+GitHub Actions runs these checks on Python 3.11–3.14 for Linux and macOS,
+then smoke-tests the installed wheel.
 
 ## Documentation
 
+- [CHANGELOG.md](CHANGELOG.md) — release history and upgrade notes.
 - [SPEC.md](SPEC.md) — design spec, including the plan-key exception.
 - [docs/TRANSPORTS.md](docs/TRANSPORTS.md) — per-provider transport status
   and the Cursor decision record.

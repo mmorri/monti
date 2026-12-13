@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator
-from pathlib import Path
 
 from .config import TIERS, RouterConfig
 from .errors import ReloginRequired

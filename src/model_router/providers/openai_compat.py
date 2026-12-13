@@ -7,7 +7,6 @@ subscription tokens: xAI cli-chat-proxy, Kimi coding, Muse.
 from __future__ import annotations
 
 import json
-import urllib.request
 from collections.abc import Iterator
 
 from ..errors import ProviderDisabled

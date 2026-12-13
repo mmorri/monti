@@ -393,8 +393,6 @@ class Router:
               session: str | None = None,
               available: Callable[[str], bool] | None = None,
               ) -> tuple[Route, Classification]:
-        from .errors import NoSubscriptionAuth
-
         mode = self.resolve_mode(model, header_mode)
         pinned = self.tier_for_mode(mode)
         if pinned is not None:

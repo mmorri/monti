@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "trivial-readme-typo",
+      "difficulty": "trivial",
+      "prompt": "Fix the typo in README.md and change nothing else.",
+      "files": {"README.md": "Monti is teh local model router.\n"},
+      "check": "grep -q 'the local' README.md && ! grep -q 'teh' README.md"
+    },
+    {
+      "id": "trivial-rename-variable",
+      "difficulty": "trivial",
+      "prompt": "Rename the local variable value to result in answer.py.",
+      "files": {"answer.py": "def answer():\n    value = 42\n    return value\n"},
+      "check": "grep -q 'result' answer.py && ! grep -q 'value' answer.py && python -c 'from answer import answer; assert answer() == 42'"
+    },
+    {"id": "trivial-whitespace", "difficulty": "trivial", "prompt": "Remove trailing whitespace from app.py without changing its logic."},
+    {"id": "trivial-spelling", "difficulty": "trivial", "prompt": "Fix the spelling mistakes in the CHANGELOG entry."},
+    {"id": "trivial-format-json", "difficulty": "trivial", "prompt": "Format config.json with two-space indentation."},
+    {"id": "trivial-comment", "difficulty": "trivial", "prompt": "Fix the comment above the retry function so it matches the behavior."},
+    {"id": "trivial-css-rename", "difficulty": "trivial", "prompt": "Rename the CSS class btn-primay to btn-primary everywhere."},
+    {"id": "trivial-newline", "difficulty": "trivial", "prompt": "Add the missing trailing newline to the text file."},
+    {"id": "trivial-log-message", "difficulty": "trivial", "prompt": "Fix the typo in this log message: 'Conection failed'."},
+    {"id": "trivial-markdown", "difficulty": "trivial", "prompt": "Format this Markdown list with consistent hyphen markers."},
+    {"id": "trivial-flag-rename", "difficulty": "trivial", "prompt": "Rename the local flag enabeld to enabled in this one function."},
+    {"id": "trivial-blank-lines", "difficulty": "trivial", "prompt": "Remove the extra blank lines at the end of this Python file."},
+
+    {
+      "id": "easy-docstring",
+      "difficulty": "easy",
+      "prompt": "Add a one-line module docstring to hello.py.",
+      "files": {"hello.py": "def hello():\n    return 'hello'\n"},
+      "check": "python -c 'import hello; assert hello.__doc__'"
+    },
+    {"id": "easy-explain-function", "difficulty": "easy", "prompt": "Explain what this five-line Python function does."},
+    {"id": "easy-greeting", "difficulty": "easy", "prompt": "Change the greeting output from Hello to Welcome in main.py."},
+    {"id": "easy-readme-command", "difficulty": "easy", "prompt": "Add the monti --help command to the README quickstart."},
+    {"id": "easy-unit-test", "difficulty": "easy", "prompt": "Add one unit test asserting that square(4) returns 16."},
+    {"id": "easy-timeout", "difficulty": "easy", "prompt": "Change the request timeout constant from 10 to 20 seconds."},
+    {"id": "easy-flag-help", "difficulty": "easy", "prompt": "Add a help description for the existing --verbose CLI flag."},
+    {"id": "easy-regex-test", "difficulty": "easy", "prompt": "Add a test showing that this regex matches a semantic version."},
+    {"id": "easy-log-line", "difficulty": "easy", "prompt": "Add an info log line before the existing shutdown call."},
+    {"id": "easy-type-hint", "difficulty": "easy", "prompt": "Add a return type hint to this small string-formatting helper."},
+    {"id": "easy-sorted-output", "difficulty": "easy", "prompt": "Print the existing names list in alphabetical order."},
+    {"id": "easy-doc-link", "difficulty": "easy", "prompt": "Add a link to docs/TRANSPORTS.md from the documentation section."},
+
+    {
+      "id": "medium-add-off-by-one",
+      "difficulty": "medium",
+      "prompt": "Debug the failing addition behavior in calc.py and fix the bug.",
+      "files": {"calc.py": "def add(a, b):\n    return a + b - 1\n"},
+      "check": "python -c 'from calc import add; assert add(2, 3) == 5; assert add(-1, 1) == 0'"
+    },
+    {
+      "id": "medium-implement-clamp",
+      "difficulty": "medium",
+      "prompt": "Implement clamp in util.py so it limits value to the inclusive minimum and maximum.",
+      "files": {"util.py": "def clamp(value, minimum, maximum):\n    pass\n"},
+      "check": "python -c 'from util import clamp; assert clamp(5, 1, 3) == 3; assert clamp(-1, 0, 3) == 0; assert clamp(2, 1, 3) == 2'"
+    },
+    {
+      "id": "medium-debug-json",
+      "difficulty": "medium",
+      "prompt": "Debug parse_config.py so invalid JSON returns an empty dictionary instead of raising.",
+      "files": {"parse_config.py": "import json\n\ndef parse_config(text):\n    return json.loads(text)\n"},
+      "check": "python -c 'from parse_config import parse_config; assert parse_config(\"bad\") == {}; assert parse_config(\"{\\\"a\\\": 1}\") == {\"a\": 1}'"
+    },
+    {"id": "medium-auth-bug", "difficulty": "medium", "prompt": "Debug why expired tokens are accepted by this auth middleware and fix it."},
+    {"id": "medium-endpoint", "difficulty": "medium", "prompt": "Implement a health endpoint returning status and the current UTC time."},
+    {"id": "medium-cache", "difficulty": "medium", "prompt": "Integrate a small in-memory cache into this catalog loader with TTL expiry."},
+    {"id": "medium-lookup", "difficulty": "medium", "prompt": "Optimize repeated membership checks in this hot path without changing behavior."},
+    {"id": "medium-async-test", "difficulty": "medium", "prompt": "Fix the failing async test and make the cancellation behavior deterministic."},
+    {"id": "medium-retry", "difficulty": "medium", "prompt": "Implement bounded retry with exponential backoff for transient HTTP failures."},
+    {"id": "medium-csv", "difficulty": "medium", "prompt": "Implement a CSV export feature for these request records with correct escaping."},
+    {"id": "medium-timezone", "difficulty": "medium", "prompt": "Debug the timezone bug causing daily stats to split across two days."},
+    {"id": "medium-deprecation", "difficulty": "medium", "prompt": "Upgrade this deprecated datetime usage and update the affected tests."},
+    {"id": "medium-permission-check", "difficulty": "medium", "prompt": "Implement the missing permission check for writes outside the workspace."},
+    {"id": "medium-pagination", "difficulty": "medium", "prompt": "Implement cursor pagination for the existing sessions list endpoint."},
+    {"id": "medium-shell-quoting", "difficulty": "medium", "prompt": "Debug shell quoting for paths containing spaces and add regression coverage."},
+
+    {
+      "id": "hard-refactor-global",
+      "difficulty": "hard",
+      "prompt": "Refactor report.py to remove the global total while preserving its output.",
+      "files": {"report.py": "total = 0\n\ndef add(value):\n    global total\n    total += value\n\ndef report():\n    return total\n"},
+      "check": "python -c 'import report; report.add(2); report.add(3); assert report.report() == 5' && ! grep -q '^total = 0' report.py"
+    },
+    {
+      "id": "hard-security-path",
+      "difficulty": "hard",
+      "prompt": "Fix the security path traversal bug in archive.py and preserve valid nested paths.",
+      "files": {"archive.py": "def safe_name(name):\n    return name.lstrip('/')\n"},
+      "check": "python -c 'from archive import safe_name; assert \"..\" not in safe_name(\"../secret\").split(\"/\"); assert safe_name(\"a/b.txt\") == \"a/b.txt\"'"
+    },
+    {"id": "hard-plugin-billing", "difficulty": "hard", "prompt": "Design a plugin architecture for a multi-tenant billing system with isolation and auditing."},
+    {"id": "hard-refactor-modules", "difficulty": "hard", "prompt": "Refactor this router into policy, selection, and telemetry modules without regressions."},
+    {"id": "hard-deadlock", "difficulty": "hard", "prompt": "Diagnose the race condition and deadlock in this lock ordering and implement a fix."},
+    {"id": "hard-distributed-migration", "difficulty": "hard", "prompt": "Design a zero-downtime distributed migration for this sharded session store."},
+    {"id": "hard-concurrency", "difficulty": "hard", "prompt": "Fix the concurrency bug in this worker pool and prove shutdown cannot lose jobs."},
+    {"id": "hard-performance", "difficulty": "hard", "prompt": "Investigate this performance regression and optimize the algorithm without changing output."},
+    {"id": "hard-event-sourcing", "difficulty": "hard", "prompt": "Architect an event-sourced session history with compaction and deterministic replay."},
+    {"id": "hard-tenant-design", "difficulty": "hard", "prompt": "Design tenant isolation, quotas, and failover for this multi-region inference service."},
+    {"id": "hard-security-audit", "difficulty": "hard", "prompt": "Perform a security review of this OAuth callback flow and fix token leakage risks."}
+  ]
+}
