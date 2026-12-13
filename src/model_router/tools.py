@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import fnmatch
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
+from .checkpoints import CheckpointManager
+from .hooks import HookRunner
 from .http import request as http_request
+from .mcp import MCPManager
 from .permissions import PermissionEngine, format_rule, is_protected_config_path
 from .sandbox import bwrap_available, run_sandboxed
 
@@ -22,9 +29,25 @@ MATCH_LIMIT = 200
 MAX_GREP_BYTES = 2 * 1024 * 1024
 _PROTECTED_DIRS = frozenset({".git", ".aws", ".codex", ".agents"})
 _SKIP_DIRS = frozenset({"node_modules", "__pycache__", "venv"})
+READ_ONLY_TOOLS = frozenset({"list_files", "read_file", "find_files", "grep_files"})
+MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_shell"})
 
 # Approval callback: returns True/False, or ("once"|"session"|"deny", optional widened target).
 ApproveFn = Callable[..., object]
+AskUserFn = Callable[[str, list[str]], str]
+
+
+def make_unified_diff(label: str, old: str, new: str, *, max_lines: int = 80) -> str:
+    """Compact unified diff for edit/write approvals and transcript previews."""
+    lines = list(difflib.unified_diff(
+        old.splitlines(), new.splitlines(),
+        fromfile=f"a/{label}", tofile=f"b/{label}", n=2, lineterm="",
+    ))
+    if not lines:
+        return "(no changes)"
+    if len(lines) > max_lines:
+        return "\n".join(lines[:max_lines]) + f"\n... (+{len(lines) - max_lines} more diff lines)"
+    return "\n".join(lines)
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -71,6 +94,12 @@ TOOLS = [
           "read_url permission for the host (asks by default).",
           {"url": {"type": "string", "description": "http:// or https:// URL"}},
           ["url"]),
+    _tool("ask_user", "Ask the user a clarifying question with optional discrete choices "
+          "when genuinely blocked on a user decision.",
+          {"question": {"type": "string", "description": "Concise question to display"},
+           "options": {"type": "array", "items": {"type": "string"},
+                       "description": "Optional short choices (2-5 items)"}},
+          ["question"]),
 ]
 
 
@@ -84,11 +113,33 @@ def _blocked(rule: str) -> str:
 
 class WorkspaceTools:
     def __init__(self, root: Path, approve: ApproveFn,
-                 permissions: PermissionEngine | None = None):
+                 permissions: PermissionEngine | None = None,
+                 *,
+                 checkpoints: CheckpointManager | None = None,
+                 hooks: HookRunner | None = None,
+                 mcp: MCPManager | None = None,
+                 ask_user_fn: AskUserFn | None = None,
+                 cancel_event: threading.Event | None = None):
         self.root = root.resolve()
         self.approve = approve
         self.permissions = permissions or PermissionEngine(
             workspace=self.root, sandbox_available=bwrap_available())
+        self.checkpoints = checkpoints
+        self.hooks = hooks
+        self.mcp = mcp
+        self.ask_user_fn = ask_user_fn
+        self.cancel_event = cancel_event
+        self.plan_mode = False
+
+    def all_tool_schemas(self) -> list[dict]:
+        """Built-in tools (filtered in Plan mode) plus discovered MCP tools."""
+        base = (
+            [t for t in TOOLS if t["function"]["name"] not in MUTATING_TOOLS]
+            if self.plan_mode else list(TOOLS)
+        )
+        if self.mcp is not None:
+            base.extend(self.mcp.openai_tools())
+        return base
 
     def _label(self, path: Path) -> str:
         try:
@@ -240,8 +291,24 @@ class WorkspaceTools:
             process = subprocess.Popen(
                 command, shell=True, cwd=self.root,
                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+            deadline = time.monotonic() + 120.0
             try:
-                code = process.wait(timeout=120)
+                if self.cancel_event is None:
+                    code = process.wait(timeout=120)
+                else:
+                    while True:
+                        if self.cancel_event.is_set():
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                            raise InterruptedError("Cancelled by user")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, 120)
+                        try:
+                            code = process.wait(timeout=min(0.1, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
@@ -274,6 +341,7 @@ class WorkspaceTools:
                     cwd=self.root,
                     read_roots=list(perms.extra_read_roots),
                     write_roots=list(perms.extra_write_roots),
+                    cancel_event=self.cancel_event,
                 )
                 return f"Exit code: {code}\n{body}"
             except TimeoutError as exc:
@@ -319,11 +387,102 @@ class WorkspaceTools:
         text = resp.body.decode("utf-8", "replace")
         return text[:OUTPUT_LIMIT] + ("\n[output truncated]" if len(text) > OUTPUT_LIMIT else "")
 
+    def _rg_find_files(self, pattern: str) -> list[str] | None:
+        rg = shutil.which("rg")
+        if not rg:
+            return None
+        try:
+            proc = subprocess.run(
+                [rg, "--files", "--glob", "!.git", "--glob", "!.aws",
+                 "--glob", "!.codex", "--glob", "!.agents",
+                 "--glob", "!node_modules", "--glob", "!__pycache__", "--glob", "!venv"],
+                cwd=str(self.root), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=15, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode not in (0, 1):
+            return None
+        matches: list[str] = []
+        for raw in proc.stdout.decode("utf-8", "replace").splitlines():
+            rel = raw.strip().lstrip("./")
+            if not rel:
+                continue
+            candidate = self.root / rel
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(self.root) or is_protected_config_path(resolved):
+                continue
+            if self._matches_glob(rel, candidate.name, pattern):
+                matches.append(rel)
+                if len(matches) >= MATCH_LIMIT:
+                    break
+        return matches
+
+    def _rg_grep_files(self, regex_body: str, base: Path,
+                       glob_filter: str | None) -> list[str] | None:
+        rg = shutil.which("rg")
+        if not rg:
+            return None
+        argv = [
+            rg, "-n", "--no-heading", "--color", "never",
+            "--max-filesize", str(MAX_GREP_BYTES),
+            "--glob", "!.git", "--glob", "!.aws",
+            "--glob", "!.codex", "--glob", "!.agents",
+            "--glob", "!node_modules", "--glob", "!__pycache__", "--glob", "!venv",
+        ]
+        if glob_filter:
+            argv.extend(["--glob", glob_filter])
+        argv.extend(["--", regex_body, str(base)])
+        try:
+            proc = subprocess.run(
+                argv, cwd=str(self.root), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=15, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode == 2:
+            # Regex error or rg issue — fall back to Python regex error check.
+            return None
+        matches: list[str] = []
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            if not line:
+                continue
+            # Normalize absolute prefix back to workspace-relative path.
+            prefix = str(self.root) + os.sep
+            if line.startswith(prefix):
+                line = line[len(prefix):]
+            file_part = line.split(":", 1)[0]
+            try:
+                resolved = (self.root / file_part).resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(self.root) or is_protected_config_path(resolved):
+                continue
+            matches.append(line[:540])
+            if len(matches) >= MATCH_LIMIT:
+                break
+        return matches
+
     def execute(self, name: str, arguments: str) -> str:
         try:
             args = json.loads(arguments or "{}")
             if not isinstance(args, dict):
                 raise ValueError("tool arguments must be an object")
+
+            if self.plan_mode and name in MUTATING_TOOLS:
+                return (f"Blocked: Plan mode is read-only ({name} is disabled). "
+                        "Inspect files and present your plan, or switch to Agent mode (Shift+Tab).")
+
+            pre_notes: list[str] = []
+            if self.hooks is not None:
+                pre = self.hooks.run("pre_tool", name, args)
+                pre_notes.extend(pre.notes)
+                if pre.blocked:
+                    return "\n".join(pre_notes) or f"Blocked by pre_tool hook for {name}."
+
             if name == "list_files":
                 directory = self.path(args.get("path", "."))
                 result = "\n".join(p.name + ("/" if p.is_dir() else "")
@@ -370,29 +529,38 @@ class WorkspaceTools:
                 if occurrences > 1 and not replace_all:
                     raise ValueError(f"old text matches {occurrences} times; add more "
                                      "context to make it unique or set replace_all")
+                updated = (content.replace(old, new) if replace_all
+                           else content.replace(old, new, 1))
                 label = self._label(path)
-                preview = f"old: {old[:400]!r}\nnew: {new[:400]!r}"
+                diff_text = make_unified_diff(label, content, updated)
                 if not self._ask(
                         "write_file", path.as_posix(),
-                        f"Edit {label} ({occurrences} replacement(s))?\n{preview}",
+                        f"Edit {label} ({occurrences} replacement(s))?\n{diff_text}",
                         widenable=True):
                     if self.permissions.decide("write_file", path.as_posix()) == "deny":
                         return _blocked(format_rule("write_file", path.as_posix()))
                     return _denied()
-                path.write_text(content.replace(old, new) if replace_all
-                                else content.replace(old, new, 1), encoding="utf-8")
-                result = f"Edited {label} ({occurrences} replacement(s))"
+                if self.checkpoints is not None:
+                    self.checkpoints.snapshot_before_write(path)
+                path.write_text(updated, encoding="utf-8")
+                if self.checkpoints is not None:
+                    self.checkpoints.snapshot_after_write(path)
+                result = f"Edited {label} ({occurrences} replacement(s))\n{diff_text}"
             elif name == "find_files":
                 pattern = args["pattern"]
                 if not isinstance(pattern, str) or not pattern.strip():
                     raise ValueError("pattern must be a nonempty glob")
-                matches = []
-                for file in self._workspace_files():
-                    relative = file.relative_to(self.root).as_posix()
-                    if self._matches_glob(relative, file.name, pattern):
-                        matches.append(relative)
-                        if len(matches) >= MATCH_LIMIT:
-                            break
+                rg_matches = self._rg_find_files(pattern)
+                if rg_matches is not None:
+                    matches = rg_matches
+                else:
+                    matches = []
+                    for file in self._workspace_files():
+                        relative = file.relative_to(self.root).as_posix()
+                        if self._matches_glob(relative, file.name, pattern):
+                            matches.append(relative)
+                            if len(matches) >= MATCH_LIMIT:
+                                break
                 result = "\n".join(matches) or "no matches"
             elif name == "grep_files":
                 regex_body = args["pattern"]
@@ -404,26 +572,30 @@ class WorkspaceTools:
                     raise ValueError(f"invalid regular expression: {exc}") from None
                 base = self.path(args.get("path", "."))
                 glob_filter = args.get("glob")
-                matches = []
-                for file in self._workspace_files():
-                    if not file.is_relative_to(base):
-                        continue
-                    if glob_filter and not fnmatch.fnmatch(file.name, glob_filter):
-                        continue
-                    try:
-                        if file.stat().st_size > MAX_GREP_BYTES:
+                rg_matches = self._rg_grep_files(regex_body, base, glob_filter)
+                if rg_matches is not None:
+                    matches = rg_matches
+                else:
+                    matches = []
+                    for file in self._workspace_files():
+                        if not file.is_relative_to(base):
                             continue
-                        text = file.read_text(encoding="utf-8")
-                    except (UnicodeDecodeError, OSError):
-                        continue
-                    for lineno, line in enumerate(text.splitlines(), 1):
-                        if regex.search(line):
-                            matches.append(f"{file.relative_to(self.root).as_posix()}"
-                                           f":{lineno}:{line[:500]}")
-                            if len(matches) >= MATCH_LIMIT:
-                                break
-                    if len(matches) >= MATCH_LIMIT:
-                        break
+                        if glob_filter and not fnmatch.fnmatch(file.name, glob_filter):
+                            continue
+                        try:
+                            if file.stat().st_size > MAX_GREP_BYTES:
+                                continue
+                            text = file.read_text(encoding="utf-8")
+                        except (UnicodeDecodeError, OSError):
+                            continue
+                        for lineno, line in enumerate(text.splitlines(), 1):
+                            if regex.search(line):
+                                matches.append(f"{file.relative_to(self.root).as_posix()}"
+                                               f":{lineno}:{line[:500]}")
+                                if len(matches) >= MATCH_LIMIT:
+                                    break
+                        if len(matches) >= MATCH_LIMIT:
+                            break
                 result = "\n".join(matches) or "no matches"
             elif name == "write_file":
                 path = self.path(args["path"], write=True)
@@ -431,7 +603,9 @@ class WorkspaceTools:
                 if not isinstance(content, str):
                     raise ValueError("content must be a string")
                 label = self._label(path)
-                preview = content[:2000]
+                old_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+                preview = (make_unified_diff(label, old_text, content)
+                           if old_text else content[:2000])
                 if not self._ask(
                         "write_file", path.as_posix(),
                         f"Write {label} ({len(content)} characters)?\n{preview}",
@@ -439,9 +613,13 @@ class WorkspaceTools:
                     if self.permissions.decide("write_file", path.as_posix()) == "deny":
                         return _blocked(format_rule("write_file", path.as_posix()))
                     return _denied()
+                if self.checkpoints is not None:
+                    self.checkpoints.snapshot_before_write(path)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8")
-                result = f"Wrote {label}"
+                if self.checkpoints is not None:
+                    self.checkpoints.snapshot_after_write(path)
+                result = f"Wrote {label}" + (f"\n{preview}" if old_text else "")
             elif name == "run_shell":
                 command = args["command"]
                 if not isinstance(command, str) or not command.strip():
@@ -449,8 +627,38 @@ class WorkspaceTools:
                 result = self._run_shell(command.strip())
             elif name == "fetch_url":
                 result = self._fetch_url(args["url"])
+            elif name == "ask_user":
+                question = str(args.get("question") or "").strip()
+                if not question:
+                    raise ValueError("question must be a nonempty string")
+                raw_opts = args.get("options") or []
+                options = [str(o).strip() for o in raw_opts if str(o).strip()][:8]
+                if self.ask_user_fn is None:
+                    return "User input unavailable in non-interactive mode."
+                answer = self.ask_user_fn(question, options)
+                result = f"User answered: {answer}" if answer else "User did not answer."
+            elif self.mcp is not None and self.mcp.has_tool(name):
+                spec = self.mcp.tool_spec(name)
+                target = f"{spec.server}:{spec.name}" if spec else name
+                if not self._ask(
+                        "mcp", target,
+                        f"Call MCP tool {target}?\n{json.dumps(args)[:800]}",
+                        widenable=True):
+                    if self.permissions.decide("mcp", target) == "deny":
+                        return _blocked(format_rule("mcp", target))
+                    return _denied()
+                result = self.mcp.call_tool(name, args)
             else:
                 raise ValueError(f"unknown tool: {name}")
+
+            if self.hooks is not None:
+                post = self.hooks.run("post_tool", name, args, result_text=result)
+                if post.notes:
+                    result = result + "\n" + "\n".join(post.notes)
+            if pre_notes:
+                result = "\n".join(pre_notes) + "\n" + result
             return result[:OUTPUT_LIMIT] + ("\n[output truncated]" if len(result) > OUTPUT_LIMIT else "")
-        except (ValueError, OSError, KeyError, TypeError) as exc:
+        except InterruptedError:
+            raise
+        except (ValueError, OSError, KeyError, TypeError, RuntimeError) as exc:
             return f"Error: {exc}"

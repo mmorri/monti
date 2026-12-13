@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import time
 from collections import Counter
 from pathlib import Path
 
@@ -92,6 +91,29 @@ def cmd_status(_args) -> int:
         state = _token_status(creds)
         who = f" ({identity})" if identity else ""
         print(f"{provider_id}: logged in{who} · {state}")
+    return 0
+
+
+def cmd_trust(args) -> int:
+    from .trust import WorkspaceTrust
+
+    workspace = Path(args.workspace).expanduser().resolve()
+    store = WorkspaceTrust()
+    if args.revoke:
+        if store.revoke(workspace):
+            print(f"Revoked workspace automation trust: {workspace}")
+            return 0
+        print("Workspace automation was not trusted.", file=sys.stderr)
+        return 1
+    try:
+        fingerprints = store.trust(workspace)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Trusted workspace automation: {workspace}")
+    for name in sorted(fingerprints):
+        print(f"  approved .monti/{name} (SHA-256 {fingerprints[name][:12]}…)")
+    print("Changing either file requires approval again.")
     return 0
 
 
@@ -329,6 +351,57 @@ def cmd_stats(args) -> int:
     return 0
 
 
+def cmd_eval(args) -> int:
+    from .evaluation import (
+        classification_report,
+        execute_tasks,
+        load_tasks,
+        write_results,
+    )
+
+    try:
+        tasks = load_tasks(Path(args.dataset).expanduser())
+        if args.limit is not None:
+            if args.limit < 1:
+                raise ValueError("--limit must be positive")
+            tasks = tasks[:args.limit]
+        if not 0 <= args.min_accuracy <= 1:
+            raise ValueError("--min-accuracy must be between 0 and 1")
+        report: dict = {"classification": classification_report(tasks)}
+        classification = report["classification"]
+        print(f"Heuristic classifier: {classification['correct']}/{classification['total']} "
+              f"correct ({classification['accuracy']:.1%})")
+        if args.show_errors:
+            for result in classification["results"]:
+                if not result["ok"]:
+                    print(f"  {result['id']}: expected {result['expected']}, "
+                          f"got {result['actual']}")
+        if args.execute:
+            executable = [task for task in tasks if task.check]
+            if not executable:
+                raise ValueError("no selected tasks define a verifier check")
+            report["live"] = execute_tasks(
+                load_config(args.config),
+                tasks,
+                modes=args.mode or ["auto"],
+                max_steps=args.max_steps,
+            )
+            for mode, summary in report["live"]["summary"].items():
+                print(f"{mode}: {summary['successes']}/{summary['total']} passed "
+                      f"({summary['success_rate']:.1%}) · "
+                      f"avg {summary['average_latency_ms']:.0f}ms · "
+                      f"p95 {summary['p95_latency_ms']:.0f}ms · "
+                      f"{summary['tokens']} tokens · "
+                      f"{summary['rotations']} rotations · "
+                      f"{summary['escalations']} escalations")
+        if args.output:
+            write_results(Path(args.output).expanduser(), report)
+        return 0 if classification["accuracy"] >= args.min_accuracy else 1
+    except (OSError, ValueError) as exc:
+        print(f"evaluation error: {exc}", file=sys.stderr)
+        return 1
+
+
 def cmd_chat(args) -> int:
     from contextlib import redirect_stdout
     from .agent import TerminalAgent
@@ -377,12 +450,19 @@ def cmd_chat(args) -> int:
         preset = getattr(args, "permission_preset", None)
         sandbox_flag = getattr(args, "sandbox", None)
         add_dirs = [Path(p).expanduser().resolve() for p in (getattr(args, "add_dir", None) or [])]
+        plan_flag = bool(getattr(args, "plan", False))
         agent = TerminalAgent(
             app, workspace, mode=mode, yes=args.yes, max_steps=args.max_steps,
             permission_preset=preset,
             sandbox=sandbox_flag,
             add_dirs=add_dirs,
+            plan_mode=plan_flag,
         )
+        resume_id = getattr(args, "resume", None)
+        cont = bool(getattr(args, "continue_session", False))
+        if cont or resume_id is not None:
+            note = agent.resume_session(None if (cont or resume_id == "__LATEST__") else resume_id)
+            print(note, file=sys.stderr)
         prompt = " ".join(args.prompt)
         if not sys.stdin.isatty():
             piped = sys.stdin.read().strip()
@@ -390,12 +470,18 @@ def cmd_chat(args) -> int:
             if not prompt:
                 raise ValueError("provide a task as an argument or on stdin")
         if prompt:
-            agent.turn(prompt)
-            return 0
+            try:
+                agent.turn(prompt)
+                return 0
+            finally:
+                agent.close()
         from .tui import run_tui, should_use_tui
         plain = bool(getattr(args, "plain", False))
         if should_use_tui(plain=plain, has_prompt=False):
-            return run_tui(agent, app)
+            try:
+                return run_tui(agent, app)
+            finally:
+                agent.close()
         return agent.run()
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
@@ -476,6 +562,10 @@ def build_parser() -> argparse.ArgumentParser:
     logout.set_defaults(func=cmd_logout)
     status = sub.add_parser("status", help="show stored subscription logins")
     status.set_defaults(func=cmd_status)
+    trust = sub.add_parser("trust", help="approve or revoke workspace hooks and MCP configuration")
+    trust.add_argument("--workspace", default=".", help="workspace directory (default: current directory)")
+    trust.add_argument("--revoke", action="store_true", help="revoke approval for this workspace")
+    trust.set_defaults(func=cmd_trust)
     serve_p = sub.add_parser("serve", help="run the OpenAI-compatible proxy")
     serve_p.add_argument("--config", default=None, help="path to config.yaml")
     serve_p.add_argument("--port", type=int, default=None, help="listen port")
@@ -490,6 +580,22 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--log-dir", default=None, help="override log directory")
     stats.add_argument("--last", type=int, default=None, help="summarize only the last N entries")
     stats.set_defaults(func=cmd_stats)
+    evaluate = sub.add_parser("eval", help="score classification or run verifier-checked live tasks")
+    evaluate.add_argument("--dataset", default="evaluations/tasks.json", help="evaluation JSON dataset")
+    evaluate.add_argument("--config", default=None, help="path to config.yaml")
+    evaluate.add_argument("--limit", type=int, default=None, help="use only the first N tasks")
+    evaluate.add_argument("--mode", action="append",
+                          choices=("auto", "everyday-only", "moderate-only", "high-only",
+                                   "very-high-only", "weak-first-escalate"),
+                          help="live routing mode; repeat for comparisons (default: auto)")
+    evaluate.add_argument("--execute", action="store_true",
+                          help="run tasks with verifier checks using live subscriptions")
+    evaluate.add_argument("--max-steps", type=int, default=20, help="maximum model calls per live task")
+    evaluate.add_argument("--output", default=None, help="write full metrics and results as JSON")
+    evaluate.add_argument("--show-errors", action="store_true", help="list misclassified task ids")
+    evaluate.add_argument("--min-accuracy", type=float, default=0.0,
+                          help="fail unless heuristic accuracy meets this 0..1 threshold")
+    evaluate.set_defaults(func=cmd_eval)
     setup = sub.add_parser("setup", help="connect subscriptions, auto-pick models, save config")
     setup.add_argument("--out", default=None, help="write config here instead of the user config")
     setup.add_argument("--no-browser", action="store_true",
@@ -529,7 +635,13 @@ def build_parser() -> argparse.ArgumentParser:
                          help="disable terminal sandbox")
     chat.add_argument("--add-dir", action="append", default=[],
                       help="grant read/write access to an extra directory (repeatable)")
-    chat.add_argument("--max-steps", type=int, default=20, help="maximum model calls per task")
+    chat.add_argument("--max-steps", type=int, default=50, help="maximum model calls per task")
+    chat.add_argument("-c", "--continue", dest="continue_session", action="store_true",
+                      help="continue the most recent session for this workspace")
+    chat.add_argument("--resume", nargs="?", const="__LATEST__", default=None,
+                      help="resume a saved session by id/prefix (or latest when omitted)")
+    chat.add_argument("--plan", action="store_true",
+                      help="start in read-only Plan mode (toggle with Shift+Tab in TUI)")
     chat.add_argument("--plain", action="store_true",
                       help="classic line-based REPL instead of the interactive TUI")
     chat.set_defaults(func=cmd_chat)
@@ -538,7 +650,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = {"login", "logout", "status", "serve", "models", "stats",
+    commands = {"login", "logout", "status", "trust", "serve", "models", "stats", "eval",
                 "chat", "setup", "doctor", "opencode"}
     if not argv or (argv[0] not in commands and argv[0] not in ("-h", "--help", "-V", "--version")):
         argv.insert(0, "chat")

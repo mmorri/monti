@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -13,7 +12,6 @@ from model_router.permissions import (
     format_rule,
     load_permissions,
     parse_rule,
-    rule_matches,
 )
 from model_router.sandbox import bwrap_available, run_sandboxed
 from model_router.tools import WorkspaceTools
@@ -23,10 +21,12 @@ def test_parse_and_format_rule():
     rule = parse_rule("command(git)")
     assert rule.action == "command" and rule.target == "git"
     assert format_rule("read_url", "pypi.org") == "read_url(pypi.org)"
+    mcp_rule = parse_rule("mcp(server:tool)")
+    assert mcp_rule.action == "mcp" and mcp_rule.target == "server:tool"
     with pytest.raises(ValueError):
         parse_rule("not-a-rule")
     with pytest.raises(ValueError):
-        parse_rule("mcp(server)")
+        parse_rule("bogus_action(server)")
 
 
 def test_precedence_deny_over_ask_over_allow(tmp_path):

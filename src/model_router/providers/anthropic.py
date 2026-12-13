@@ -213,14 +213,46 @@ def to_messages_payload(request: ChatRequest) -> dict:
             messages.append({"role": mapped_role, "content": value})
     body = {"model": request.model, "messages": messages, "stream": request.stream,
             "max_tokens": request.max_tokens or 4096}
-    if system_parts:
-        body["system"] = "\n\n".join(system_parts)
+    system_text = "\n\n".join(system_parts) if system_parts else ""
+    # Enable Anthropic ephemeral prompt caching on agent/tool or multi-turn
+    # requests (saves ~90% quota on repeated system + tool + history prefixes),
+    # while keeping minimal tool-less requests simple.
+    enable_cache = bool(request.tools) or len(system_text) >= 1024 or len(messages) >= 4
+    if system_text:
+        if enable_cache:
+            body["system"] = [{
+                "type": "text",
+                "text": system_text,
+                "cache_control": {"type": "ephemeral"},
+            }]
+        else:
+            body["system"] = system_text
     if request.temperature is not None:
         body["temperature"] = request.temperature
     if request.tools:
-        body["tools"] = [{"name": t["function"]["name"],
-                          "description": t["function"].get("description", ""),
-                          "input_schema": t["function"]["parameters"]} for t in request.tools]
+        tools = [{"name": t["function"]["name"],
+                  "description": t["function"].get("description", ""),
+                  "input_schema": t["function"]["parameters"]} for t in request.tools]
+        if enable_cache and tools:
+            tools[-1]["cache_control"] = {"type": "ephemeral"}
+        body["tools"] = tools
+    if enable_cache and len(messages) >= 4:
+        # Tag the most recent user/tool turn as a conversation cache breakpoint.
+        for msg in reversed(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                msg["content"] = [{
+                    "type": "text",
+                    "text": content,
+                    "cache_control": {"type": "ephemeral"},
+                }]
+            elif isinstance(content, list) and content:
+                last = content[-1]
+                if isinstance(last, dict):
+                    last["cache_control"] = {"type": "ephemeral"}
+            break
     if request.tool_choice:
         choice = request.tool_choice
         if isinstance(choice, str) and choice in ("auto", "required", "none"):

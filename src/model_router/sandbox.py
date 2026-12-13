@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 OUTPUT_LIMIT = 24000
@@ -104,6 +106,7 @@ def run_sandboxed(
         read_roots: list[Path] | None = None,
         write_roots: list[Path] | None = None,
         timeout: float = 120,
+        cancel_event: threading.Event | None = None,
 ) -> tuple[int, str]:
     """Run command inside bwrap. Raises RuntimeError if bwrap is missing."""
     if not bwrap_available():
@@ -117,8 +120,24 @@ def run_sandboxed(
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(
             argv, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + timeout
         try:
-            code = process.wait(timeout=timeout)
+            if cancel_event is None:
+                code = process.wait(timeout=timeout)
+            else:
+                while True:
+                    if cancel_event.is_set():
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+                        raise InterruptedError("Cancelled by user")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    try:
+                        code = process.wait(timeout=min(0.1, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()

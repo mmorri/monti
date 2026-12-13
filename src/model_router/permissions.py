@@ -14,7 +14,7 @@ Decision = Literal["allow", "ask", "deny"]
 Preset = Literal["default", "request_review", "turbo"]
 
 ACTIONS = frozenset({
-    "read_file", "write_file", "read_url", "command",
+    "read_file", "write_file", "read_url", "command", "mcp",
 })
 
 PRESETS = frozenset({"default", "request_review", "turbo"})
@@ -184,6 +184,14 @@ def rule_matches(rule: Rule, action: str, target: str,
         # Deny/Ask still prefix-match so `command(sudo)` blocks `sudo rm`.
         return _command_matches(
             rule.target, target, force_exact_on_danger=for_allow)
+    if action == "mcp":
+        rt = rule.target.strip().lower()
+        t = target.strip().lower()
+        if rt == "*" or rt == t:
+            return True
+        if rt.endswith(":*"):
+            return t.startswith(rt[:-1])
+        return False
     return False
 
 
@@ -356,6 +364,9 @@ class PermissionEngine:
             return "ask"
 
         if action == "read_url":
+            return "ask"
+
+        if action == "mcp":
             return "ask"
 
         if action == "command":

@@ -1,6 +1,5 @@
 import io
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -143,20 +142,21 @@ def test_shell_runs_in_workspace_and_reports_exit(tmp_path):
 def test_edit_file_unique_ambiguous_and_missing(tmp_path):
     tools = WorkspaceTools(tmp_path, lambda _: True)
     (tmp_path / 'a.txt').write_text('alpha beta gamma\nbeta again\n')
-    assert tools.execute('edit_file', '{"path":"a.txt","old":"beta gamma","new":"BETA"}') \
-        == 'Edited a.txt (1 replacement(s))'
+    edit_out = tools.execute('edit_file', '{"path":"a.txt","old":"beta gamma","new":"BETA"}')
+    assert edit_out.startswith('Edited a.txt (1 replacement(s))')
+    assert '-alpha beta gamma' in edit_out and '+alpha BETA' in edit_out
     assert (tmp_path / 'a.txt').read_text() == 'alpha BETA\nbeta again\n'
     # 'beta' now appears once -> unique replace succeeds without replace_all
     assert tools.execute('edit_file', '{"path":"a.txt","old":"beta again","new":"x"}') \
-        == 'Edited a.txt (1 replacement(s))'
+        .startswith('Edited a.txt (1 replacement(s))')
     (tmp_path / 'c.txt').write_text('dup dup\n')
     assert tools.execute('edit_file', '{"path":"c.txt","old":"dup","new":"x"}') \
         .startswith('Error:')
     assert tools.execute('edit_file', '{"path":"c.txt","old":"nope","new":"x"}') \
         .startswith('Error:')
     assert tools.execute('edit_file',
-        '{"path":"c.txt","old":"dup","new":"x","replace_all":true}') == \
-        'Edited c.txt (2 replacement(s))'
+        '{"path":"c.txt","old":"dup","new":"x","replace_all":true}').startswith(
+        'Edited c.txt (2 replacement(s))')
     denied = WorkspaceTools(
         tmp_path, lambda _: False,
         permissions=PermissionEngine(
