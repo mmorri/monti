@@ -15,6 +15,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
+def config_root() -> Path:
+    """Monti's user config root: `$MODEL_ROUTER_CONFIG_DIR` or ~/.config/model-router."""
+    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "model-router"
+
+
 @dataclass
 class Credentials:
     access: str = ""
@@ -40,7 +48,7 @@ class Credentials:
 
 class TokenStore:
     def __init__(self, root: Path | None = None):
-        self.root = root or (Path.home() / ".config" / "model-router")
+        self.root = root or config_root()
 
     def providers(self) -> list[str]:
         if not self.root.is_dir():

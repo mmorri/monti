@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-router"
-version = "0.3.0"
+version = "0.4.0"
 description = "Subscription-only difficulty-based model router (no API keys)"
 requires-python = ">=3.11"
 dependencies = ["pyyaml>=6", "textual>=0.89"]
@@ -27,6 +27,11 @@ where = ["src"]
 [tool.coverage.run]
 branch = true
 source = ["model_router"]
+
+[tool.coverage.report]
+# Ratchet floor: was 70% at v0.3.0; raise as provider/TUI coverage improves
+# instead of letting it drift down silently.
+fail_under = 65
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

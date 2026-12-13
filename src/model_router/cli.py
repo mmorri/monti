@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -13,7 +17,7 @@ from .config import RouterConfig
 from .errors import NoSubscriptionAuth, RouterError
 from .http import HttpStatusError, now_ms
 from .providers import REGISTRY, create
-from .store import TokenStore
+from .store import TokenStore, config_root
 
 DEFAULT_CONFIG = Path("config.yaml")
 
@@ -196,8 +200,17 @@ def cmd_models(args) -> int:
         for tier, entry in gateway.tier_status().items():
             ready = [c for c in entry["candidates"] if c["ok"]]
             if ready:
-                print(f"{tier}: " + " · ".join(
-                    f"{c['provider']}/{c['model']}" for c in ready))
+                def _label(c) -> str:
+                    label = f"{c['provider']}/{c['model']}"
+                    if c.get("used_tokens"):
+                        label += f" ({int(c['used_tokens']):,} tok used)"
+                    windows = ((c.get("rate_limit") or {}).get("windows") or [])
+                    for win in windows[:1]:
+                        if win.get("percent_used") is not None:
+                            label += f" [{win.get('label')}: {float(win['percent_used']):.0f}% used]"
+                    return label
+
+                print(f"{tier}: " + " · ".join(_label(c) for c in ready))
                 for candidate in ready:
                     pid = candidate["provider"]
                     if pid not in seen:
@@ -253,6 +266,17 @@ def cmd_models(args) -> int:
 
 
 def _read_jsonl(path: Path) -> list[dict]:
+    from .log import rotated_log_paths
+
+    records: list[dict] = []
+    paths = rotated_log_paths(path) if path.suffix == ".jsonl" else (
+        [path] if path.is_file() else [])
+    for segment in paths:
+        records.extend(_read_jsonl_segment(segment))
+    return records
+
+
+def _read_jsonl_segment(path: Path) -> list[dict]:
     if not path.is_file():
         return []
     records: list[dict] = []
@@ -545,6 +569,164 @@ def cmd_opencode(args) -> int:
     return 0
 
 
+def cmd_skills(args) -> int:
+    from .instructions import (discover_skills, find_skill, find_skill_dirs,
+                               load_skill_content, skill_name_for_dir)
+
+    action = args.skills_command
+    workspace = Path(getattr(args, "workspace_dir", ".") or ".").expanduser().resolve()
+    global_root = config_root() / "skills"
+    workspace_root = workspace / ".monti" / "skills"
+    target_root = workspace_root if getattr(args, "workspace_local", False) else global_root
+
+    if action == "list":
+        skills = discover_skills(workspace)
+        if getattr(args, "json", False):
+            print(json.dumps([{
+                "name": s.name, "description": s.description, "source": s.source,
+                "path": str(s.path), "manual_only": s.manual_only,
+                "allowed_tools": s.allowed_tools,
+            } for s in skills], indent=2))
+            return 0
+        if not skills:
+            print("No skills discovered. Add one with `monti skills new <name>` or "
+                  "`monti skills add <path-or-git-url>`; Monti also reads "
+                  ".agents/skills, .claude/skills, and ~/.agents/skills.")
+            return 0
+        for skill in skills:
+            desc = f" — {skill.description}" if skill.description else ""
+            manual = " [manual only]" if skill.manual_only else ""
+            print(f"{skill.name} ({skill.source}){manual}{desc}")
+        return 0
+
+    if action == "show":
+        try:
+            print(load_skill_content(workspace, args.name))
+            return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if action == "new":
+        slug = args.name.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", slug):
+            print(f"error: invalid skill name {args.name!r} "
+                  "(use lowercase letters, digits, '-' and '_')", file=sys.stderr)
+            return 1
+        dest = target_root / slug
+        if dest.exists():
+            print(f"error: skill already exists: {dest}", file=sys.stderr)
+            return 1
+        description = " ".join((args.description or "").split()) \
+            or "TODO: say when this skill should be used"
+        dest.mkdir(parents=True)
+        (dest / "SKILL.md").write_text(
+            "---\n"
+            f"name: {slug}\n"
+            f"description: {json.dumps(description)}\n"
+            "---\n\n"
+            f"# {slug}\n\n"
+            "## When to use\n\n"
+            "- TODO: the situations this skill applies to.\n\n"
+            "## Instructions\n\n"
+            "- TODO: step-by-step guidance the agent should follow.\n\n"
+            "## Resources\n\n"
+            "Put reference files or helper scripts in this directory and mention\n"
+            "them here; the agent reads them on demand.\n",
+            encoding="utf-8")
+        print(f"created {dest / 'SKILL.md'}")
+        return 0
+
+    if action == "add":
+        source = args.source
+        is_git = source.startswith(("http://", "https://", "git@", "ssh://")) \
+            or source.endswith(".git")
+        tmpdir: Path | None = None
+        try:
+            if is_git:
+                tmpdir = Path(tempfile.mkdtemp(prefix="monti-skill-"))
+                repo = tmpdir / "repo"
+                try:
+                    proc = subprocess.run(
+                        ["git", "clone", "--depth", "1", "--", source, str(repo)],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, timeout=180, check=False)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"error: git clone failed: {exc}", file=sys.stderr)
+                    return 1
+                if proc.returncode != 0:
+                    tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                    print("error: git clone failed: " + " | ".join(tail), file=sys.stderr)
+                    return 1
+                src_root = repo / args.path if args.path else repo
+            else:
+                src_root = Path(source).expanduser()
+                if args.path:
+                    src_root = src_root / args.path
+                if not src_root.exists():
+                    print(f"error: no such path: {src_root}", file=sys.stderr)
+                    return 1
+            skill_dirs = find_skill_dirs(src_root)
+            if not skill_dirs:
+                print(f"error: no SKILL.md found under {src_root} "
+                      "(expected a skill dir or a skills collection)", file=sys.stderr)
+                return 1
+            installed = 0
+            for skill_dir in skill_dirs:
+                skill_name = skill_name_for_dir(skill_dir)
+                folder = skill_name if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", skill_name.lower()) \
+                    else skill_dir.name
+                dest = target_root / folder
+                if dest.exists() or dest.is_symlink():
+                    if not args.force:
+                        print(f"skip {skill_name}: {dest} already exists (use --force)")
+                        continue
+                    if dest.is_symlink() or dest.is_file():
+                        dest.unlink()
+                    else:
+                        shutil.rmtree(dest)
+                target_root.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(
+                    skill_dir, dest,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+                print(f"installed {skill_name} -> {dest}")
+                installed += 1
+            return 0 if installed else 1
+        finally:
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if action == "remove":
+        wanted = args.name.strip().lower()
+        found: Path | None = None
+        if target_root.is_dir():
+            for child in sorted(p for p in target_root.iterdir() if p.is_dir()):
+                if not (child / "SKILL.md").is_file():
+                    continue
+                if skill_name_for_dir(child).lower() == wanted \
+                        or child.name.lower() == wanted:
+                    found = child
+                    break
+        if found is None:
+            info = find_skill(workspace, args.name)
+            if info is not None:
+                print(f"error: skill {args.name!r} lives at {info.path} ({info.source}); "
+                      "it is not Monti-owned — remove it with that harness",
+                      file=sys.stderr)
+            else:
+                print(f"error: skill not found: {args.name!r}", file=sys.stderr)
+            return 1
+        if found.is_symlink():
+            found.unlink()
+        else:
+            shutil.rmtree(found)
+        print(f"removed {args.name} ({found})")
+        return 0
+
+    print(f"error: unknown skills action {action!r}", file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="monti",
                                      description="Terminal coding assistant with subscription model routing",
@@ -612,6 +794,34 @@ def build_parser() -> argparse.ArgumentParser:
     opencode.add_argument("--config", default=None, help="path to config.yaml")
     opencode.add_argument("--port", type=int, default=None, help="override proxy port")
     opencode.set_defaults(func=cmd_opencode)
+    skills_p = sub.add_parser("skills", help="list, show, add, scaffold, and remove Agent Skills")
+    skills_sub = skills_p.add_subparsers(dest="skills_command", required=True)
+    s_list = skills_sub.add_parser("list", help="list discovered skills (Monti + cross-harness roots)")
+    s_list.add_argument("--workspace", dest="workspace_dir", default=".")
+    s_list.add_argument("--json", action="store_true")
+    s_list.set_defaults(func=cmd_skills)
+    s_show = skills_sub.add_parser("show", help="print a skill's loaded instructions")
+    s_show.add_argument("name")
+    s_show.add_argument("--workspace", dest="workspace_dir", default=".")
+    s_show.set_defaults(func=cmd_skills)
+    s_add = skills_sub.add_parser("add", help="install a skill from a local path or git URL")
+    s_add.add_argument("source", help="skill dir, SKILL.md file, collection dir, or git URL")
+    s_add.add_argument("--path", default=None, help="subdir inside the source/repo holding the skill(s)")
+    s_add.add_argument("--force", action="store_true", help="replace an existing installed copy")
+    s_add.add_argument("--workspace", dest="workspace_local", action="store_true",
+                       help="install into ./.monti/skills instead of the user skills dir")
+    s_add.set_defaults(func=cmd_skills)
+    s_new = skills_sub.add_parser("new", help="scaffold a new SKILL.md")
+    s_new.add_argument("name")
+    s_new.add_argument("--description", default="")
+    s_new.add_argument("--workspace", dest="workspace_local", action="store_true",
+                       help="scaffold into ./.monti/skills instead of the user skills dir")
+    s_new.set_defaults(func=cmd_skills)
+    s_remove = skills_sub.add_parser("remove", help="remove a Monti-owned skill")
+    s_remove.add_argument("name")
+    s_remove.add_argument("--workspace", dest="workspace_local", action="store_true",
+                          help="remove from ./.monti/skills instead of the user skills dir")
+    s_remove.set_defaults(func=cmd_skills)
     chat = sub.add_parser("chat", help="interactive session or one-shot coding task")
     chat.add_argument("prompt", nargs="*", help="task; omit for an interactive session")
     chat.add_argument("--config", help="path to config.yaml")
@@ -651,7 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     commands = {"login", "logout", "status", "trust", "serve", "models", "stats", "eval",
-                "chat", "setup", "doctor", "opencode"}
+                "chat", "setup", "doctor", "opencode", "skills"}
     if not argv or (argv[0] not in commands and argv[0] not in ("-h", "--help", "-V", "--version")):
         argv.insert(0, "chat")
     args = build_parser().parse_args(argv)

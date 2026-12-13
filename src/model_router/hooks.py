@@ -19,13 +19,10 @@ from pathlib import Path
 
 import yaml
 
+from .store import config_root as _config_root
+
 HOOK_TIMEOUT_S = 15.0
 HOOK_OUTPUT_LIMIT = 4000
-
-
-def _config_root() -> Path:
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    return Path(override) if override else (Path.home() / ".config" / "model-router")
 
 
 @dataclass

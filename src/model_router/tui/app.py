@@ -18,7 +18,7 @@ from ..config import TIERS
 from ..errors import RouterError
 from ..http import HttpStatusError
 from ..proxy import ProxyApp
-from .blocks import format_diff_rich
+from .blocks import format_diff_rich, format_quota_lines
 from .cat import CAT_SLEEP_AFTER_S, CatState
 from .theme import MONTI_CSS
 from .widgets import AssistantBlock, Composer, RightRail, Transcript, TranscriptBlock
@@ -388,6 +388,7 @@ class MontiApp(App):
         self._cat_sleep_subtick: int = 0
         self._last_activity: float = time.monotonic()
         self._cat_sleep_after: float = CAT_SLEEP_AFTER_S
+        self._last_quota_sync: float = 0.0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="root"):
@@ -422,6 +423,38 @@ class MontiApp(App):
         _, _, label = self.agent.context_summary()
         self.query_one(RightRail).set_context(label)
 
+    def _sync_quota_rail(self, providers: list[str] | None = None,
+                         current: str | None = None) -> None:
+        """Refresh the quota section: active wallet's reported windows + local burn."""
+        if providers is None or current is None:
+            pref, _pos, _total, all_providers = self._subscription_snapshot()
+            if providers is None:
+                providers = all_providers
+            if current is None:
+                current = pref
+                if not current and self.agent._last_route_key is not None:
+                    current = self.agent._last_route_key[1]
+        gateway = getattr(self.proxy, "gateway", None) \
+            or getattr(getattr(self.agent, "app", None), "gateway", None)
+        usage: dict[str, tuple[int, int]] = {}
+        snapshots: dict[str, dict] = {}
+        wallet_usage = getattr(gateway, "wallet_usage", None)
+        if callable(wallet_usage):
+            for pid in providers:
+                try:
+                    usage[pid] = wallet_usage(pid)
+                except Exception:  # noqa: BLE001 — rail must not break the TUI
+                    pass
+        snapshots_fn = getattr(gateway, "rate_limit_snapshots", None)
+        if callable(snapshots_fn):
+            try:
+                snapshots = dict(snapshots_fn())
+            except Exception:  # noqa: BLE001
+                snapshots = {}
+        self.query_one(RightRail).set_quota(
+            format_quota_lines(list(providers), current, usage, snapshots))
+        self._last_quota_sync = time.monotonic()
+
     def _set_cat(self, state: CatState, *, reset_tick: bool = False) -> None:
         if state != self._cat_state or reset_tick:
             self._cat_state = state
@@ -435,6 +468,8 @@ class MontiApp(App):
             self._set_cat("standing", reset_tick=True)
 
     def _tick_cat(self) -> None:
+        if time.monotonic() - self._last_quota_sync >= 5.0:
+            self._sync_quota_rail()
         if self._busy:
             if self._cat_state != "thinking":
                 self._set_cat("thinking", reset_tick=True)
@@ -501,12 +536,13 @@ class MontiApp(App):
         if shown and shown in providers:
             pos = providers.index(shown) + 1
             total = len(providers)
-        self.agent.app.router._preferred_provider = shown
+        self.agent.app.router.preferred_provider = shown
         self.query_one(RightRail).set_route(
             tier, shown, model,
             position=pos or None, total=total or None, hint=True,
             all_providers=providers)
         self._sync_effort_rail(shown, model)
+        self._sync_quota_rail(providers, shown)
 
     def _refresh_wallet_preview(self) -> None:
         """Show the preferred subscription among every ready login."""
@@ -527,9 +563,10 @@ class MontiApp(App):
             position=pos, total=total, hint=True,
             all_providers=providers)
         self._sync_effort_rail(provider, model)
+        self._sync_quota_rail(providers, provider)
 
     def _set_route(self, tier: str, provider: str, model: str) -> None:
-        self.agent.app.router._preferred_provider = provider
+        self.agent.app.router.preferred_provider = provider
         self._show_wallet(tier, provider, model)
 
     def _rotate_wallet(self, steps: int = 1) -> str | None:
@@ -817,6 +854,8 @@ class MontiApp(App):
                 "/compact          (summarize older turns to free context)\n"
                 "/undo             (rewind last turn & restore edited files)\n"
                 "/sessions [id]    (resume saved sessions)\n"
+                "/skills           (list available Agent Skills)\n"
+                "/skill <name> [task]  (load a skill, then run the task)\n"
                 "/mcp              (show connected MCP servers & tools)\n"
                 "/trust            (approve current workspace hooks & MCP config)\n"
                 "/permissions  /allow action(target)\n"
@@ -893,6 +932,22 @@ class MontiApp(App):
         if command == "/mcp":
             transcript.add_system(
                 self.agent.automation_status() + "\n" + self.agent.mcp.summary())
+            return
+        if command == "/skills":
+            transcript.add_system(self.agent.skills_summary())
+            return
+        if command == "/skill":
+            skill_name, _, rest = argument.partition(" ")
+            if not skill_name.strip():
+                transcript.add_error(
+                    "Usage: /skill <name> [task]\n" + self.agent.skills_summary())
+                return
+            try:
+                expanded = self.agent.skill_turn_prompt(skill_name.strip(), rest)
+            except ValueError as exc:
+                transcript.add_error(str(exc))
+                return
+            self._start_turn(expanded)
             return
         if command == "/wallet":
             # Bare /wallet opens the scrollable picker; next/prev/name stay inline.
@@ -981,7 +1036,7 @@ class MontiApp(App):
         for choice in choices:
             wallets = ", ".join(sorted({opt[1] for opt in choice["options"]}))
             items.append((choice["key"], f"{choice['label']}  ({wallets})"))
-        current = self.agent.app.router._preferred_model_key
+        current = self.agent.app.router.preferred_model_key
 
         def _apply(picked: str | None) -> None:
             if picked:

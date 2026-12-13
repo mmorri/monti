@@ -294,7 +294,9 @@ class AnthropicTransport(ChatTransport):
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
+            self._notify_response_headers(getattr(exc, "headers", None))
             raise HttpStatusError("POST", MESSAGES_URL, exc.code) from None
+        self._notify_response_headers(getattr(resp, "headers", None))
         with resp:
             if not self.request.stream:
                 try:

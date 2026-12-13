@@ -228,7 +228,10 @@ def test_cancel_event_aborts_shell_promptly(tmp_path: Path):
     assert elapsed < 3.0
 
 
-def test_instructions_skills_custom_commands_and_hooks(tmp_path: Path):
+def test_instructions_skills_custom_commands_and_hooks(tmp_path: Path, monkeypatch):
+    # Skills discovery also reads cross-harness home roots; isolate HOME so
+    # the developer's real ~/.claude/skills etc. don't leak into the fixture.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     cfg = tmp_path / "cfg"
     ws = tmp_path / "repo" / "sub"
     (tmp_path / "repo" / ".git").mkdir(parents=True)
@@ -403,6 +406,11 @@ def test_diff_rich_and_at_file_and_tui_harness(tmp_path: Path):
             # Context meter rendered on rail.
             ctx_w = tui.query_one("#rail-context", Static)
             assert "/ " in str(ctx_w.render())
+
+            # Quota section rendered on rail (stub gateway reports nothing yet).
+            quota_w = tui.query_one("#rail-quota", Static)
+            quota_text = str(quota_w.render())
+            assert "Z.ai" in quota_text or "—" in quota_text
 
             # Shift+Tab toggles Plan mode on rail.
             await pilot.press("shift+tab")

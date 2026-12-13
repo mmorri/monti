@@ -95,6 +95,8 @@ class RightRail(Vertical):
         yield Static("auto", id="rail-mode", classes="rail-body")
         yield Label("wallet", classes="rail-label")
         yield Static("—", id="rail-wallet", classes="rail-body")
+        yield Label("quota", classes="rail-label")
+        yield Static("—", id="rail-quota", classes="rail-body")
         yield Label("model", classes="rail-label")
         yield Static("—", id="rail-model", classes="rail-body")
         yield Label("effort", classes="rail-label")
@@ -121,6 +123,9 @@ class RightRail(Vertical):
         else:
             widget.remove_class("rail-plan")
             widget.update(mode)
+
+    def set_quota(self, text: str) -> None:
+        self.query_one("#rail-quota", Static).update(text or "—")
 
     def set_context(self, label: str) -> None:
         self.query_one("#rail-context", Static).update(label or "0 / 200k (0%)")

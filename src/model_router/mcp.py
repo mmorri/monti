@@ -24,14 +24,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .store import config_root as _config_root
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_TIMEOUT_S = 30.0
 MCP_OUTPUT_LIMIT = 24000
-
-
-def _config_root() -> Path:
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    return Path(override) if override else (Path.home() / ".config" / "model-router")
 
 
 @dataclass

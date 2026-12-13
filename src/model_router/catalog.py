@@ -14,15 +14,14 @@ import time
 from pathlib import Path
 
 from .models import coding_families, family_id, is_coding_model
-from .store import TokenStore
+from .store import TokenStore, config_root
 
 CATALOG_TTL_S = 6 * 60 * 60  # 6 hours
 CATALOG_FILENAME = "catalogs.json"
 
 
 def catalog_path(store: TokenStore | None = None) -> Path:
-    root = (store.root if store is not None
-            else Path.home() / ".config" / "model-router")
+    root = store.root if store is not None else config_root()
     return root / CATALOG_FILENAME
 
 

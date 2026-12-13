@@ -157,10 +157,15 @@ def _normalize_mode(raw: str) -> str:
 
 class Router:
     def __init__(self, config: RouterConfig, classifier: Classifier,
-                 tracker: EscalationTracker | None = None):
+                 tracker: EscalationTracker | None = None,
+                 wallet_score: Callable[[str], float | None] | None = None):
         self.config = config
         self.classifier = classifier
         self.tracker = tracker or EscalationTracker(config)
+        # Optional least-burn-first wallet ranking (Gateway.wallet_score):
+        # lower is better, None counts as infinitely burned. Explicit user
+        # preference (preferred provider/model) still outranks it.
+        self.wallet_score = wallet_score
         # Global preferred subscription (provider id) and preferred model
         # family key (display-label, wallet-agnostic). Model choice sets the
         # family; wallet is chosen as the least-loaded ready subscription
@@ -170,6 +175,24 @@ class Router:
         # Catalog-only pick not present in any tier pool — injected into
         # effective_pool until cleared (/mode or a pooled model selection).
         self._session_pin: Tier | None = None
+
+    # Public preference accessors — agent/TUI/session code should use these
+    # instead of poking the privates above.
+    @property
+    def preferred_provider(self) -> str | None:
+        return self._preferred_provider
+
+    @preferred_provider.setter
+    def preferred_provider(self, value: str | None) -> None:
+        self._preferred_provider = value
+
+    @property
+    def preferred_model_key(self) -> str | None:
+        return self._preferred_model_key
+
+    @preferred_model_key.setter
+    def preferred_model_key(self, value: str | None) -> None:
+        self._preferred_model_key = value
 
     def set_session_pin(self, provider: str, model: str) -> None:
         self._session_pin = Tier(provider, model)
@@ -265,11 +288,15 @@ class Router:
         if not pool:
             return pool
 
-        def sort_key(item: tuple[int, Tier]) -> tuple[int, int, int]:
+        def sort_key(item: tuple[int, Tier]) -> tuple[int, int, float, int]:
             index, cand = item
             by_model = 0 if model_key and family(cand.model) == model_key else 1
             by_wallet = 0 if pref_p and cand.provider == pref_p else 1
-            return (by_model, by_wallet, index)
+            score = 0.0
+            if self.wallet_score is not None:
+                raw = self.wallet_score(cand.provider)
+                score = float("inf") if raw is None else float(raw)
+            return (by_model, by_wallet, score, index)
 
         ranked = sorted(enumerate(pool), key=sort_key)
         return [cand for _i, cand in ranked]

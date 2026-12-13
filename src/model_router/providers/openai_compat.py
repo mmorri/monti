@@ -64,7 +64,9 @@ class OpenAICompatTransport(ChatTransport):
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
+            self._notify_response_headers(getattr(exc, "headers", None))
             raise HttpStatusError("POST", self.url, exc.code) from None
+        self._notify_response_headers(getattr(resp, "headers", None))
         if not self.request.stream:
             with resp:
                 try:

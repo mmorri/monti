@@ -81,7 +81,7 @@ Screen {
     margin-bottom: 1;
 }
 
-#rail-mode, #rail-wallet, #rail-model, #rail-effort, #rail-context, #rail-tools {
+#rail-mode, #rail-wallet, #rail-quota, #rail-model, #rail-effort, #rail-context, #rail-tools {
     margin-bottom: 1;
     height: auto;
 }

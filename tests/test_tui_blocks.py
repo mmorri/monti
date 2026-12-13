@@ -3,7 +3,10 @@
 from model_router.tui.app import should_use_tui
 from model_router.tui.blocks import (
     classify_prompt,
+    format_duration,
     format_model,
+    format_quota_lines,
+    format_rate_window,
     format_wallet,
     short_model,
     tool_preview,
@@ -33,6 +36,47 @@ def test_format_helpers():
     assert format_model("glm-5.3-flash") == "GLM 5.3 Flash"
     assert short_model("claude-haiku-4-5") == "Haiku 4.5"
     assert short_model("kimi-for-coding-highspeed") == "Kimi Fast"
+
+
+def test_format_duration_and_rate_window():
+    assert format_duration(45) == "45s"
+    assert format_duration(12 * 60) == "12m"
+    assert format_duration(2 * 3600 + 41 * 60) == "2h41m"
+    assert format_duration(3 * 86400 + 2 * 3600) == "3d2h"
+    now = 1_700_000_000.0
+    line = format_rate_window(
+        {"label": "5h", "percent_used": 38.4, "remaining": None, "limit": None,
+         "reset_at": now + 2 * 3600 + 41 * 60, "reset_after_s": None}, now)
+    assert line == "5h: 38% used · resets in 2h41m"
+    line = format_rate_window(
+        {"label": "tokens", "percent_used": None, "remaining": 750, "limit": 1000,
+         "reset_at": None, "reset_after_s": 300}, now)
+    assert line == "tokens: 750/1,000 left · resets in 5m"
+
+
+def test_format_quota_lines():
+    now = 1_700_000_000.0
+    text = format_quota_lines(
+        ["anthropic", "kimi", "zai"], "anthropic",
+        usage={"anthropic": (84000, 12), "kimi": (12000, 3)},
+        snapshots={"anthropic": {"windows": [
+            {"label": "5h", "percent_used": 38.0, "remaining": None, "limit": None,
+             "reset_at": now + 7200, "reset_after_s": None},
+            {"label": "7d", "percent_used": 12.0, "remaining": None, "limit": None,
+             "reset_at": None, "reset_after_s": 3 * 86400},
+        ]}},
+        now_ts=now)
+    lines = text.splitlines()
+    assert lines[0] == "● Anthropic"
+    assert lines[1] == "  5h: 38% used · resets in 2h"
+    assert lines[2] == "  7d: 12% used · resets in 3d0h"
+    assert lines[3] == "  local: 84k tok · 12 req"
+    assert "○ Kimi 12k tok" in lines[4]
+    assert "○ Z.ai" in lines[4]
+
+    empty = format_quota_lines(["kimi"], "kimi", {}, {}, now_ts=now)
+    assert empty == "● Kimi\n  no quota reported yet"
+    assert format_quota_lines([], None, {}, {}) == "—"
 
 
 def test_should_use_tui_gates(monkeypatch):

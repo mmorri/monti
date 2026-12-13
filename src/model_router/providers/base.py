@@ -41,6 +41,21 @@ class ChatRequest:
 
 
 class ChatTransport(ABC):
+    # Optional hook installed by Gateway.chat: called with the upstream
+    # response headers (success and HTTPError alike) so rate-limit/quota
+    # windows providers report per-response can be surfaced in the UI.
+    on_response_headers: Callable[[dict], None] | None = None
+
+    def _notify_response_headers(self, headers) -> None:
+        callback = getattr(self, "on_response_headers", None)
+        if not callable(callback) or headers is None:
+            return
+        try:
+            items = headers.items() if hasattr(headers, "items") else headers
+            callback({str(k): str(v) for k, v in items})
+        except Exception:  # noqa: BLE001 — quota telemetry must never break chat
+            pass
+
     @abstractmethod
     def run(self) -> Iterator[ChatChunk]:
         ...

@@ -363,9 +363,11 @@ class WindsurfTransport(ChatTransport):
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
+            self._notify_response_headers(getattr(exc, "headers", None))
             if exc.code == 401:
                 invalidate_user_jwt(self.account_key, self.api_host)
             raise HttpStatusError("POST", url, exc.code) from None
+        self._notify_response_headers(getattr(resp, "headers", None))
 
         call_index: list[str] = []  # announced call ids, in order
         finish_reason: str | None = None

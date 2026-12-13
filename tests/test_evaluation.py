@@ -11,16 +11,16 @@ from model_router.evaluation import EvaluationTask, classification_report, load_
 
 def test_committed_dataset_and_offline_report():
     tasks = load_tasks(Path("evaluations/tasks.json"))
-    assert len(tasks) == 50
+    assert len(tasks) == 70
     assert sum(bool(task.check) for task in tasks) == 8
     assert len({task.difficulty for task in tasks}) == 4
 
     report = classification_report(tasks)
-    assert report["total"] == 50
-    assert 0 <= report["accuracy"] <= 1
+    assert report["total"] == 70
+    assert report["accuracy"] >= 0.95
     assert sum(
         count for row in report["confusion"].values() for count in row.values()
-    ) == 50
+    ) == 70
 
 
 def test_dataset_validation_rejects_unsafe_paths():

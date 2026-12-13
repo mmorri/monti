@@ -560,9 +560,10 @@ def test_no_api_key_reads_in_source():
     allowed_fragments = ("create_api_key", "exchange_user_api_key", "_reject_api_keys",
                          "api_key\", \"apikey", "forbidden field", "API keys",
                          "minted subscription key", "OAuth-issued")
-    # Non-secret env: TUI color gate, permissions config dir, sandbox passthrough.
+    # Non-secret env: TUI color gate, config-dir overrides (Monti's own and
+    # the cross-harness skills roots'), sandbox passthrough.
     allowed_env = (
-        "NO_COLOR", "MODEL_ROUTER_CONFIG_DIR",
+        "NO_COLOR", "MODEL_ROUTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
         "PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR",
         "PYTHONPATH", "VIRTUAL_ENV",
     )
@@ -758,10 +759,15 @@ def test_429_cools_down_and_rotation_skips_it(tmp_path: Path):
     assert status == 200
     assert app.gateway.cooling(first)  # quota-drained wallet leaves rotation
     assert not app.gateway.cooling(second)
-    # Next request routes straight to the surviving wallet.
+    # Next request routes straight to a surviving wallet — never the cooled
+    # one. With least-burned ranking it picks an untouched wallet (the second
+    # wallet already burned serving the request above), so assert membership
+    # in the surviving pool rather than a fixed config position.
     route, _ = app.router.route([{"role": "user", "content": "fix typo"}],
                                 "router-auto", available=app.available)
-    assert route.candidate.provider == second and route.candidate_index == 1
+    surviving = {c.provider for c in app.config.tiers["everyday"] if c.provider != first}
+    assert route.candidate.provider in surviving
+    assert app.available(route.candidate.provider)
 
 
 def test_dead_wallet_is_skipped_but_tier_survives(tmp_path: Path):
@@ -1427,8 +1433,13 @@ def test_proxy_preserves_tool_calls(tmp_path: Path):
             yield ChatChunk(kind="finish", finish_reason="tool_calls")
 
     app = _app(tmp_path)
-    provider = app.gateway._providers["kimi"]
-    provider.open_chat = lambda *_args: ToolTransport()
+    # Stub every moderate wallet: least-burned routing may switch wallets
+    # between the non-streaming and streaming calls (the first call burns
+    # the initially chosen wallet), and this test is about stream conversion.
+    for cand in app.config.tiers["moderate"]:
+        stub = app.gateway._providers.get(cand.provider)
+        if stub is not None:
+            stub.open_chat = lambda *_args: ToolTransport()
     body = {"model": "router-moderate", "messages": [{"role": "user", "content": "read a file"}]}
     status, _, raw = _post(app, body)
     assert status == 200
@@ -1590,9 +1601,16 @@ def test_classifier_wallet_timeout_falls_through(tmp_path: Path, monkeypatch):
         if backup.provider not in (first, second):
             app.gateway.mark_cooldown(backup.provider, seconds=60)
 
+    import time
+
+    started = time.monotonic()
     result = app.classifier.classify(_AMBIGUOUS)
+    elapsed = time.monotonic() - started
     assert (result.verdict, result.source) == ("trivial", "model")
     assert app._classifier_meta.get("wallet", "").startswith(f"{second}/")
+    # The 0.2s cap must actually bound routing (the slow transport sleeps 5s;
+    # an executor shutdown(wait=True) used to stall the full 5s here).
+    assert elapsed < 2.0
 
 
 def test_developer_role_in_responses_and_windsurf():
@@ -1631,3 +1649,166 @@ def test_windsurf_401_invalidates_cached_jwt(monkeypatch):
         list(ws.WindsurfTransport("acct-401", ChatRequest(model="m", messages=[])).run())
     assert exc_info.value.status == 401
     assert key not in ws._jwt_cache
+
+
+# -- quota-aware wallet routing -------------------------------------------------
+
+def _scored_router(scores):
+    from model_router.config import Tier
+
+    cfg = RouterConfig()
+    cfg.tiers["everyday"] = [Tier("kimi", "m1"), Tier("zai", "m2")]
+    return Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None),
+                  wallet_score=lambda p: scores.get(p))
+
+
+def test_wallet_score_prefers_least_burned_wallet():
+    router = _scored_router({"kimi": 500.0, "zai": 10.0})
+    candidate, index = router.pick_candidate("everyday")
+    assert candidate.provider == "zai"
+    assert index == 0  # position in the ranked pool, not the config order
+
+    # No score data (None) counts as infinitely burned, not free.
+    router = _scored_router({"kimi": 5.0, "zai": None})
+    candidate, _index = router.pick_candidate("everyday")
+    assert candidate.provider == "kimi"
+
+    # An explicit wallet preference still outranks burn order.
+    router = _scored_router({"kimi": 500.0, "zai": 10.0})
+    router.preferred_provider = "kimi"
+    candidate, _index = router.pick_candidate("everyday")
+    assert candidate.provider == "kimi"
+
+
+def test_gateway_usage_tracking_and_seeding(tmp_path: Path):
+    gateway = Gateway(RouterConfig(), TokenStore(tmp_path / "store"))
+    assert gateway.record_usage("kimi", 100) == 100
+    assert gateway.record_usage("kimi", None) == 101  # un-metered call counts as 1
+    assert gateway.wallet_usage("kimi") == (101, 2)
+    assert gateway.wallet_score("kimi") == 101.0
+
+    gateway.seed_usage_from_records([
+        {"ok": True, "provider": "zai", "usage": {"total_tokens": 50}},
+        {"ok": True, "provider": "zai", "usage": {"prompt_tokens": 2, "completion_tokens": 3}},
+        {"ok": False, "provider": "zai", "usage": {"total_tokens": 999}},
+        {"ok": True, "usage": {"total_tokens": 7}},
+        "not-a-record",
+    ])
+    assert gateway.wallet_usage("zai") == (55, 2)
+    assert gateway.usage_snapshot() == {"kimi": 101, "zai": 55}
+
+    log_path = tmp_path / "requests.jsonl"
+    log_path.write_text(
+        '{"ok": true, "provider": "xai", "usage": {"total_tokens": 42}}\n'
+        "not json\n", encoding="utf-8")
+    gateway.seed_usage_from_files([log_path])
+    assert gateway.wallet_usage("xai") == (42, 1)
+
+
+def test_proxy_rotates_to_least_burned_wallet(tmp_path: Path):
+    app = _app(tmp_path)
+    everyday = app.config.tiers["everyday"]
+    first_provider, second_provider = everyday[0].provider, everyday[1].provider
+    seen: list[dict] = []
+
+    def call():
+        headers: dict = {}
+        app.chat_completion(
+            {"model": "router-everyday",
+             "messages": [{"role": "user", "content": "hello"}]},
+            {}, on_route=headers.update)
+        seen.append(headers)
+
+    call()
+    assert seen[-1]["X-Router-Provider"] == first_provider
+    call()
+    # The first wallet now has recorded burn; the untouched wallet wins.
+    assert seen[-1]["X-Router-Provider"] == second_provider
+    assert app.gateway.wallet_usage(first_provider)[1] == 1
+
+
+def test_parse_rate_limit_headers_shapes():
+    from model_router.gateway import parse_rate_limit_headers
+
+    now = 1_700_000_000.0
+    snap = parse_rate_limit_headers("anthropic", {
+        "Anthropic-RateLimit-Unified-5h-Utilization": "0.38",
+        "anthropic-ratelimit-unified-5h-reset": str(now + 7200),
+        "anthropic-ratelimit-unified-7d-utilization": "0.12",
+    }, now=now)
+    assert snap is not None and snap["provider"] == "anthropic"
+    by_label = {w["label"]: w for w in snap["windows"]}
+    assert by_label["5h"]["percent_used"] == 38.0
+    assert by_label["5h"]["reset_at"] == now + 7200
+    assert by_label["7d"]["percent_used"] == 12.0
+
+    generic = parse_rate_limit_headers("kimi", {
+        "x-ratelimit-tokens-limit": "1000",
+        "x-ratelimit-tokens-remaining": "750",
+        "x-ratelimit-tokens-reset": "300",
+        "retry-after": "60",
+    }, now=now)
+    assert generic is not None
+    labels = {w["label"]: w for w in generic["windows"]}
+    assert labels["tokens"]["remaining"] == 750
+    assert labels["tokens"]["limit"] == 1000
+    assert labels["tokens"]["percent_used"] == 25.0
+    assert labels["tokens"]["reset_after_s"] == 300.0
+    assert labels["retry-after"]["reset_after_s"] == 60.0
+
+    codex = parse_rate_limit_headers("openai", {
+        "x-codex-primary-used-percent": "55",
+        "x-codex-primary-reset-after-seconds": "3600",
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-secondary-used-percent": "0",
+        "x-codex-secondary-reset-after-seconds": "0",
+        "x-codex-secondary-window-minutes": "0",
+    }, now=now)
+    assert codex["windows"][0]["label"] == "primary (300m)"
+    assert codex["windows"][0]["percent_used"] == 55.0
+    assert codex["windows"][1]["label"] == "secondary"
+
+    assert parse_rate_limit_headers("kimi", {"content-type": "text/event-stream"}) is None
+    assert parse_rate_limit_headers("kimi", None) is None
+
+
+def test_gateway_captures_transport_response_headers(tmp_path: Path):
+    from model_router.providers.base import ChatChunk
+
+    class HeaderTransport(ChatTransport):
+        def run(self):
+            self._notify_response_headers({
+                "anthropic-ratelimit-unified-5h-utilization": "0.5",
+                "anthropic-ratelimit-unified-5h-reset": "1893456000",
+            })
+            yield ChatChunk(kind="delta", text="ok")
+            yield ChatChunk(kind="finish", finish_reason="stop")
+
+    app = _app(tmp_path)
+    provider_id = app.config.tiers["everyday"][0].provider
+    app.gateway._providers[provider_id].open_chat = \
+        lambda *_args: HeaderTransport()
+    transport, _reopen = app.gateway.chat(
+        provider_id, ChatRequest(model="m", messages=[]))
+    list(transport.run())
+
+    snapshot = app.gateway.rate_limit_snapshot(provider_id)
+    assert snapshot is not None
+    assert snapshot["windows"][0]["percent_used"] == 50.0
+    # tier_status surfaces it next to the locally observed burn.
+    status = app.gateway.tier_status()
+    cand = next(c for c in status["everyday"]["candidates"]
+                if c["provider"] == provider_id)
+    assert cand["rate_limit"] is not None
+
+
+def test_proxy_rejects_oversized_body(tmp_path: Path, monkeypatch):
+    import model_router.proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, "MAX_REQUEST_BYTES", 10)
+    status, _headers, raw = _post(_app(tmp_path), {
+        "model": "router-auto",
+        "messages": [{"role": "user", "content": "hello"}],
+    })
+    assert status == 413
+    assert "too large" in json.loads(raw)["error"]["message"]

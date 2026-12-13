@@ -164,6 +164,107 @@ def format_model(model: str) -> str:
     return short_model(model) or "—"
 
 
+def _compact_count(value: int) -> str:
+    n = int(value or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.0f}k"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def format_duration(seconds: float) -> str:
+    """Compact countdown: 45s · 12m · 2h05m · 3d2h."""
+    total = int(seconds or 0)
+    if total <= 0:
+        return "now"
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        return f"{total // 60}m"
+    if total < 86400:
+        hours, minutes = divmod(total, 3600)
+        minutes //= 60
+        return f"{hours}h{minutes:02d}m" if minutes else f"{hours}h"
+    days, rem = divmod(total, 86400)
+    return f"{days}d{rem // 3600}h"
+
+
+def format_rate_window(window: dict, now_ts: float) -> str:
+    """One provider-reported quota window, e.g. '5h: 38% used · resets in 2h41m'."""
+    label = str(window.get("label") or "quota")
+    parts: list[str] = []
+    percent = window.get("percent_used")
+    remaining, limit = window.get("remaining"), window.get("limit")
+    if percent is not None:
+        parts.append(f"{float(percent):.0f}% used")
+    elif remaining is not None and limit is not None:
+        parts.append(f"{int(remaining):,}/{int(limit):,} left")
+    elif remaining is not None:
+        parts.append(f"{int(remaining):,} left")
+    delta: float | None = None
+    if window.get("reset_at") is not None:
+        delta = float(window["reset_at"]) - now_ts
+    elif window.get("reset_after_s") is not None:
+        delta = float(window["reset_after_s"])
+    if delta is not None and delta > 0:
+        parts.append(f"resets in {format_duration(delta)}")
+    return f"{label}: " + " · ".join(parts) if parts else label
+
+
+def format_quota_lines(providers: list[str], current: str | None,
+                       usage: dict, snapshots: dict,
+                       now_ts: float | None = None) -> str:
+    """Right-rail quota section for the active subscription.
+
+    The current wallet gets its provider-reported windows (when the gateway
+    captured any) plus locally observed burn; other wallets compress to one
+    line of observed tokens. `usage` maps provider -> (tokens, requests)
+    (a bare token int also works).
+    """
+    import time as _time
+
+    if not providers:
+        return "—"
+    now = _time.time() if now_ts is None else now_ts
+    current_id = (current or "").lower()
+    if current_id not in {p.lower() for p in providers}:
+        current_id = providers[0].lower()
+
+    def usage_of(pid: str) -> tuple[int, int]:
+        raw = (usage or {}).get(pid, (0, 0))
+        if isinstance(raw, (tuple, list)):
+            tokens = int(raw[0]) if raw else 0
+            requests = int(raw[1]) if len(raw) > 1 else 0
+            return tokens, requests
+        return int(raw or 0), 0
+
+    lines: list[str] = []
+    others: list[str] = []
+    for pid in providers:
+        label = wallet_label(pid)
+        tokens, requests = usage_of(pid)
+        if pid.lower() == current_id:
+            lines.append(f"● {label}")
+            windows = ((snapshots or {}).get(pid) or {}).get("windows") or []
+            for win in windows[:2]:
+                lines.append(f"  {format_rate_window(win, now)}")
+            if tokens or requests:
+                lines.append(f"  local: {_compact_count(tokens)} tok · {requests} req")
+            elif not windows:
+                lines.append("  no quota reported yet")
+        else:
+            seg = f"○ {label}"
+            if tokens:
+                seg += f" {_compact_count(tokens)} tok"
+            others.append(seg)
+    if others:
+        lines.append("  ".join(others))
+    return "\n".join(lines)
+
+
 def mark_current_wallet(summary_parts: list[str], current: str | None) -> str:
     """Kept for /status text; rail tiers no longer use comma lists."""
     if not summary_parts:
@@ -184,6 +285,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/compact", "summarize older turns to free context"),
     ("/undo", "rewind last turn & restore edited files"),
     ("/sessions", "resume a saved session"),
+    ("/skills", "list available Agent Skills"),
+    ("/skill", "load a skill by name, then run a task"),
     ("/mcp", "show connected MCP servers & tools"),
     ("/trust", "approve this workspace's current hooks & MCP config"),
     ("/permissions", "show active sandbox & permission policy"),

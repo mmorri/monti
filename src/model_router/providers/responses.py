@@ -124,7 +124,9 @@ class ResponsesTransport(ChatTransport):
         except urllib.error.HTTPError as exc:
             from ..http import HttpStatusError
 
+            self._notify_response_headers(getattr(exc, "headers", None))
             raise HttpStatusError("POST", self.url, exc.code) from None
+        self._notify_response_headers(getattr(resp, "headers", None))
         call_index: dict[str, int] = {}
         args_streamed: set[str] = set()
         usage: dict = {}

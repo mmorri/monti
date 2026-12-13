@@ -23,19 +23,50 @@ TASK_LIMIT = 2000
 # Skip the flash round-trip for short turns — heuristic is enough.
 HEURISTIC_ONLY_MAX_CHARS = 240
 
-_TRIVIAL = ("typo", "rename", "fix comment", "format", "whitespace", "spelling")
-_MEDIUM = ("bug", "debug", "failing test", "implement", "integrat", "optimiz",
-           "database", "auth", "endpoint", "feature", "upgrade", "deprecat")
-_HARD = ("design", "refactor", "architect", "race condition", "deadlock",
-         "distributed", "migration", "security", "concurrency", "performance regression")
-
-_CHITCHAT = re.compile(
-    r"(?is)^\s*(?:user:\s*)?"
-    r"(?:hi|hello|hey|thanks|thank you|ok|okay|yes|no|yep|nope|"
-    r"are you\b|what(?:'s| is) your\b|who are you\b|how are you\b|"
-    r"good (?:morning|afternoon|evening)|ready\??|"
-    r"ping|test|status)\b"
+# Keyword patterns per severity. Matching is word-boundary based (with
+# explicit stems like ``integrat\w*``) so substrings inside unrelated words
+# — "formatting" in "string-formatting helper" — don't fire a verdict.
+# Severity precedence is hard > medium > trivial: a task that mentions both
+# a trivial edit and real work is real work, not a trivial edit.
+_TRIVIAL_PATTERNS = (
+    r"\btypos?\b", r"\b(?:mis)?spell\w*\b", r"\brename\b", r"\bwhitespace\b",
+    r"\bformat\b",
+    r"\b(?:fix|update|correct|adjust)\b.{0,30}\bcomment\b",
+    r"\bnewline\b", r"\bblank lines?\b",
 )
+_MEDIUM_PATTERNS = (
+    r"\bbug\b", r"\bdebug\b", r"\bfailing\b", r"\bimplement\w*\b",
+    r"\bintegrat\w*\b", r"\boptimiz\w*\b", r"\bdatabase\b", r"\bauth\b",
+    r"\bendpoint\b", r"\bfeature\b", r"\bupgrade\b", r"\bdeprecat\w*\b",
+    r"\bcache\b", r"\basync\b", r"\bdeterministic\b", r"\boff-by-one\b",
+    r"\bretries\b", r"\bretry\b.{0,25}\b(?:backoff|logic|mechanism|policy|with)\b",
+    r"\bbackoff\b", r"\bupload\w*\b",
+)
+_HARD_PATTERNS = (
+    r"\b(?:re)?design\w*\b", r"\brefactor\w*\b", r"\barchitect\w*\b",
+    r"\brace condition\b", r"\bdeadlock\w*\b", r"\bdistributed\b",
+    r"\bmigrat\w*\b", r"\bsecurity\b", r"\bconcurren\w*\b",
+    r"\bperformance regression\b",
+)
+
+_TRIVIAL = tuple(re.compile(p) for p in _TRIVIAL_PATTERNS)
+_MEDIUM = tuple(re.compile(p) for p in _MEDIUM_PATTERNS)
+_HARD = tuple(re.compile(p) for p in _HARD_PATTERNS)
+
+
+def _matches_any(patterns: tuple[re.Pattern, ...], lowered: str) -> bool:
+    return any(p.search(lowered) for p in patterns)
+
+
+def _keyword_verdict(lowered: str) -> str | None:
+    """Strongest severity signal in the text, or None when no keyword fires."""
+    if _matches_any(_HARD, lowered):
+        return "hard"
+    if _matches_any(_MEDIUM, lowered):
+        return "medium"
+    if _matches_any(_TRIVIAL, lowered):
+        return "trivial"
+    return None
 
 _VERDICTS = ("trivial", "easy", "medium", "hard")
 
@@ -54,20 +85,11 @@ def _body(text: str) -> str:
 def heuristic_classify(text: str) -> str:
     """Full heuristic path; default is easy (cheap / everyday)."""
     body = _body(text)
-    lowered = body.lower()
-    if any(keyword in lowered for keyword in _HARD):
-        return "hard"
-    if any(keyword in lowered for keyword in _TRIVIAL):
-        return "trivial"
-    if any(keyword in lowered for keyword in _MEDIUM):
-        return "medium"
+    verdict = _keyword_verdict(body.lower())
+    if verdict is not None:
+        return verdict
     if len(body) > 4000:
         return "hard"
-    if len(body) <= 160 and (
-            _CHITCHAT.match(body)
-            or (body.endswith("?") and len(body) < 80
-                and not any(k in lowered for k in _MEDIUM + _HARD))):
-        return "easy"
     return "easy"
 
 
@@ -77,13 +99,9 @@ def heuristic_confident(text: str) -> str | None:
     Returns None when the turn is ambiguous and a model judge may help.
     """
     body = _body(text)
-    lowered = body.lower()
-    if any(keyword in lowered for keyword in _HARD):
-        return "hard"
-    if any(keyword in lowered for keyword in _TRIVIAL):
-        return "trivial"
-    if any(keyword in lowered for keyword in _MEDIUM):
-        return "medium"
+    verdict = _keyword_verdict(body.lower())
+    if verdict is not None:
+        return verdict
     if len(body) > 4000:
         return "hard"
     if len(body) <= HEURISTIC_ONLY_MAX_CHARS:

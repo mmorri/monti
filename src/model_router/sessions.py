@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .store import config_root
+
 
 @dataclass
 class SessionMeta:
@@ -23,9 +25,7 @@ class SessionMeta:
 
 
 def default_sessions_dir() -> Path:
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    base = Path(override) if override else (Path.home() / ".config" / "model-router")
-    return base / "sessions"
+    return config_root() / "sessions"
 
 
 def _ensure_dir_0700(directory: Path) -> None:
@@ -49,10 +49,47 @@ def _first_user_title(messages: list[dict]) -> str:
 
 
 class SessionStore:
-    """Save, list, and resume Monti agent sessions (mode 0600)."""
+    """Save, list, and resume Monti agent sessions (mode 0600).
+
+    Retention is bounded: only the ``MAX_SESSIONS`` most recently updated
+    sessions are kept (enforced on every save), so the sessions directory
+    cannot grow without limit on a long-lived install.
+    """
+
+    MAX_SESSIONS = 200
 
     def __init__(self, directory: Path | None = None):
         self.directory = directory or default_sessions_dir()
+
+    def prune(self, keep: int | None = None) -> int:
+        """Delete sessions beyond the `keep` most recently updated. Returns count."""
+        keep = self.MAX_SESSIONS if keep is None else int(keep)
+        if keep < 1:
+            raise ValueError("keep must be at least 1")
+        if not self.directory.is_dir():
+            return 0
+        removed = 0
+        # Stale temp files from crashed saves are never valid sessions.
+        for stale in self.directory.glob(".*.tmp"):
+            try:
+                stale.unlink()
+                removed += 1
+            except OSError:
+                pass
+        entries: list[tuple[float, Path]] = []
+        for path in self.directory.glob("*.json"):
+            try:
+                entries.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, path in entries[keep:]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
     def path_for(self, session_id: str) -> Path:
         safe = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))
@@ -119,6 +156,10 @@ class SessionStore:
                 os.chmod(target, 0o600)
         except OSError:
             pass
+        try:
+            self.prune()
+        except OSError:
+            pass  # retention is best-effort; the save itself already succeeded
         return target
 
     def load(self, session_id: str) -> dict | None:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 import yaml
+
+from .store import config_root
 
 Decision = Literal["allow", "ask", "deny"]
 Preset = Literal["default", "request_review", "turbo"]
@@ -62,20 +63,16 @@ def format_rule(action: str, target: str) -> str:
 
 
 def default_permissions_path() -> Path:
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    base = Path(override) if override else (Path.home() / ".config" / "model-router")
-    return base / "permissions.yaml"
+    return config_root() / "permissions.yaml"
 
 
 def protected_config_roots() -> tuple[Path, ...]:
     """Config/token store roots always denied to agent file tools."""
     default_root = (Path.home() / ".config" / "model-router").resolve()
     roots = [default_root]
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    if override and override.strip():
-        custom = Path(override).expanduser().resolve()
-        if custom != default_root:
-            roots.append(custom)
+    custom = config_root().expanduser().resolve()
+    if custom != default_root:
+        roots.append(custom)
     return tuple(roots)
 
 

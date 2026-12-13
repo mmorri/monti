@@ -273,8 +273,8 @@ class TerminalAgent:
                 mode=self.mode,
                 effort=self.effort,
                 plan_mode=self.plan_mode,
-                preferred_model_key=self.app.router._preferred_model_key,
-                preferred_provider=self.app.router._preferred_provider,
+                preferred_model_key=self.app.router.preferred_model_key,
+                preferred_provider=self.app.router.preferred_provider,
             )
         except OSError:
             pass
@@ -294,8 +294,8 @@ class TerminalAgent:
         self.effort = str(data.get("effort") or self.effort)
         self.plan_mode = bool(data.get("plan_mode", False))
         self.tools.plan_mode = self.plan_mode
-        self.app.router._preferred_model_key = data.get("preferred_model_key")
-        self.app.router._preferred_provider = data.get("preferred_provider")
+        self.app.router.preferred_model_key = data.get("preferred_model_key")
+        self.app.router.preferred_provider = data.get("preferred_provider")
         msgs = list(data.get("messages") or [])
         if not msgs or msgs[0].get("role") != "system":
             msgs.insert(0, {"role": "system", "content": self._build_system_prompt()})
@@ -322,6 +322,35 @@ class TerminalAgent:
         if restored:
             return "Undid last turn: " + ", ".join(restored)
         return "Undid last turn (no files were modified)."
+
+    def skills_summary(self) -> str:
+        """Human listing of discovered skills (REPL/TUI `/skills`, CLI parity)."""
+        skills = discover_skills(self.workspace)
+        if not skills:
+            return ("No skills discovered. Add one with `monti skills new <name>`, "
+                    "`monti skills add <path-or-git-url>`, or drop a SKILL.md folder "
+                    "into .monti/skills, .agents/skills, or ~/.config/model-router/skills.")
+        lines = ["skills  (load with /skill <name> <task>, or the model loads on match):"]
+        for skill in skills:
+            desc = f" — {skill.description}" if skill.description else ""
+            manual = " [manual only]" if skill.manual_only else ""
+            src = f" ({skill.source})" if skill.source else ""
+            lines.append(f"  {skill.name}{src}{manual}{desc}")
+        return "\n".join(lines)
+
+    def skill_turn_prompt(self, name: str, argument: str = "") -> str:
+        """Prompt for an explicit `/skill <name> <task>` invocation."""
+        from .instructions import find_skill
+
+        skill = find_skill(self.workspace, name)
+        if skill is None:
+            raise ValueError(f"Unknown skill {name!r}.\n{self.skills_summary()}")
+        task = (argument or "").strip()
+        prompt = (
+            f"Use the {skill.name} skill for this task. First call load_skill "
+            f"with name \"{skill.name}\", then follow the loaded instructions."
+        )
+        return f"{prompt}\n\n{task}" if task else prompt
 
     def expand_custom_command(self, command: str, argument: str) -> str | None:
         """If `command` matches a `.monti/commands/*.md` prompt, return rendered prompt."""
@@ -480,7 +509,23 @@ class TerminalAgent:
         return rows
 
     def _provider_usage(self) -> dict[str, int]:
-        """Recent token burn per provider (proxy for remaining quota)."""
+        """Recent token burn per provider (proxy for remaining quota).
+
+        Prefers the gateway's live counters (seeded from the request log at
+        startup, updated per served request) so session burn is counted once,
+        not once in-session and again from the log tail.
+        """
+        gateway = getattr(self.app, "gateway", None)
+        snapshot = getattr(gateway, "usage_snapshot", None)
+        if callable(snapshot):
+            try:
+                usage = {str(k): int(v) for k, v in dict(snapshot()).items()}
+            except (TypeError, ValueError):
+                usage = {}
+            else:
+                for provider, tokens in getattr(self, "_wallet_tokens", {}).items():
+                    usage.setdefault(provider, int(tokens))
+                return usage
         usage: dict[str, int] = {}
         # In-session counters first.
         for provider, tokens in getattr(self, "_wallet_tokens", {}).items():
@@ -541,21 +586,21 @@ class TerminalAgent:
 
     def refresh_wallet_for_preferred_model(self) -> None:
         """Re-bind wallet to the least-loaded subscription for the chosen model."""
-        key = self.app.router._preferred_model_key
+        key = self.app.router.preferred_model_key
         if not key:
             return
         choice = next((c for c in self.ready_model_options() if c["key"] == key), None)
         if choice is None:
             return
         tier, provider, model = self.pick_wallet_for_model(choice["options"])
-        self.app.router._preferred_provider = provider
+        self.app.router.preferred_provider = provider
         self._last_route_key = (tier, provider, model)
 
     def format_models_menu(self) -> str:
         choices = self.ready_model_options()
         if not choices:
             return "No ready models. Run `monti login` / `monti doctor`."
-        current = (self.app.router._preferred_model_key or "").lower()
+        current = (self.app.router.preferred_model_key or "").lower()
         lines = [
             "models  (wallet-agnostic — pick with /models N or /models <name>)",
             f"mode: {self.mode}  ·  wallet auto-picks the least-used subscription",
@@ -599,8 +644,8 @@ class TerminalAgent:
                     f"Unknown model {spec!r}. Try /models or one of: {names}")
 
         tier, provider, model_id = self.pick_wallet_for_model(choice["options"])
-        self.app.router._preferred_model_key = choice["key"]
-        self.app.router._preferred_provider = provider
+        self.app.router.preferred_model_key = choice["key"]
+        self.app.router.preferred_provider = provider
         # Session-pin when this family is not in any configured pool.
         from .models import family_id, same_family
 
@@ -653,7 +698,7 @@ class TerminalAgent:
         self.app.router.clear_session_pin()
         # Keep wallet preference; refresh route preview tier.
         pinned = self.app.router.tier_for_mode(mode)
-        pref = self.app.router._preferred_provider
+        pref = self.app.router.preferred_provider
         if pinned and pref:
             cand = next((c for c in self.app.config.tiers.get(pinned, [])
                          if c.provider == pref), None)
@@ -677,10 +722,12 @@ class TerminalAgent:
         if arg in ("", "list", "?"):
             pref, pos, total = self.app.router.current_subscription(
                 available=self.app.available)
+            usage = self._provider_usage()
             lines = ["wallets  (pick with /wallet N|name|next|prev)"]
             for i, pid in enumerate(providers, start=1):
                 mark = "›" if pid == pref else " "
-                lines.append(f"  {i:>2}. {mark}{pid}")
+                suffix = f" · {int(usage[pid]):,} tok used" if usage.get(pid) else ""
+                lines.append(f"  {i:>2}. {mark}{pid}{suffix}")
             lines.append(f"current: {pref} ({pos} of {total})")
             return "\n".join(lines)
         if arg in ("next", "n", "+"):
@@ -694,14 +741,14 @@ class TerminalAgent:
             if index < 1 or index > len(providers):
                 raise ValueError(f"wallet index out of range (1–{len(providers)})")
             provider = providers[index - 1]
-            self.app.router._preferred_provider = provider
+            self.app.router.preferred_provider = provider
             pos, total = index, len(providers)
         else:
             match = next((p for p in providers if p == arg or p.startswith(arg)), None)
             if match is None:
                 raise ValueError("Usage: /wallet [N|next|prev|" + "|".join(providers) + "]")
             provider = match
-            self.app.router._preferred_provider = provider
+            self.app.router.preferred_provider = provider
             pos, total = providers.index(provider) + 1, len(providers)
         if provider is None:
             raise ValueError("no ready subscriptions to rotate")
@@ -899,6 +946,10 @@ class TerminalAgent:
                 burned = 1
             self._wallet_tokens[candidate.provider] = (
                 self._wallet_tokens.get(candidate.provider, 0) + burned)
+            record_usage = getattr(getattr(self.app, "gateway", None),
+                                   "record_usage", None)
+            if callable(record_usage):
+                record_usage(candidate.provider, burned)
             self.app.requests.append({"session": self.session, "interface": "cli",
                                       "tier": route.tier, "provider": candidate.provider,
                                       "provider_model": candidate.model, "mode": self.mode,
@@ -975,6 +1026,8 @@ class TerminalAgent:
                               "/compact           (summarize older turns to free context)\n"
                               "/undo              (rewind last turn & restore edited files)\n"
                               "/sessions [id]     (list or resume saved sessions)\n"
+                              "/skills            (list available Agent Skills)\n"
+                              "/skill <name> [task]  (load a skill, then run the task)\n"
                               "/mcp               (show connected MCP servers & tools)\n"
                               "/trust             (approve current workspace hooks & MCP config)\n"
                               "/permissions  /allow action(target)\n"
@@ -1057,6 +1110,20 @@ class TerminalAgent:
                                     print(f"  {s.session_id[:8]}  ({s.turns}t)  {s.title}",
                                           file=self.diagnostic)
                         continue
+                    elif command == "/skills":
+                        print(self.skills_summary(), file=self.diagnostic)
+                        continue
+                    elif command == "/skill":
+                        skill_name, _, rest = argument.partition(" ")
+                        if not skill_name.strip():
+                            print("Usage: /skill <name> [task]\n" + self.skills_summary(),
+                                  file=self.diagnostic)
+                            continue
+                        try:
+                            prompt = self.skill_turn_prompt(skill_name.strip(), rest)
+                        except ValueError as exc:
+                            print(str(exc), file=self.diagnostic)
+                            continue
                     elif command == "/mcp":
                         print(self.automation_status() + "\n" + self.mcp.summary(),
                               file=self.diagnostic)

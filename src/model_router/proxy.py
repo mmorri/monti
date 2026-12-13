@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
+import queue
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,10 @@ from .store import TokenStore
 # Per-wallet cap so a slow classifier never stalls routing (~flash is fast).
 CLASSIFIER_WALLET_TIMEOUT_S = 1.0
 CLASSIFIER_RAW_LIMIT = 200
+# Reject absurd local request bodies before reading them into memory. Long
+# agent transcripts with tool output stay far below this; base64 media is the
+# only realistic way to approach it.
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
 
 class ProxyApp:
@@ -35,13 +40,23 @@ class ProxyApp:
         directory = log_dir or self._default_log_dir()
         directory.mkdir(parents=True, exist_ok=True)
         self.requests = RequestLog(directory / "requests.jsonl")
+        # Prime least-burn wallet ranking from the recent request history so
+        # a restarted proxy does not immediately re-drain the same wallet.
+        try:
+            from .log import rotated_log_paths
+
+            self.gateway.seed_usage_from_files(
+                rotated_log_paths(directory / "requests.jsonl"))
+        except Exception:  # noqa: BLE001 — seeding is best-effort
+            pass
         self._classifier_meta: dict = {}
         self.classifier = Classifier(
             model_fn=self._classifier_model_fn,
             log_fn=ClassificationLog(directory / "classifications.jsonl"),
             meta_fn=lambda: dict(self._classifier_meta),
         )
-        self.router = Router(config, self.classifier)
+        self.router = Router(config, self.classifier,
+                             wallet_score=self.gateway.wallet_score)
         # Live subscription catalogs (TTL disk cache); used to resolve effort.
         self.catalogs: dict[str, list[str]] = {}
         try:
@@ -150,15 +165,34 @@ class ProxyApp:
         return wallets
 
     def _collect_with_timeout(self, runner):
-        """Run a transport collector under the per-wallet classifier timeout."""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(lambda: list(runner.run()))
+        """Run a transport collector under the per-wallet classifier timeout.
+
+        A daemon thread + queue, not a ThreadPoolExecutor context manager:
+        exiting an executor waits for the stuck worker, which silently turned
+        the 1s cap into "however long the wallet takes". On timeout the daemon
+        keeps running in the background (provider transports self-timeout)
+        without stalling routing or process exit.
+        """
+        results: queue.Queue = queue.Queue(maxsize=1)
+
+        def collect() -> None:
             try:
-                return future.result(timeout=CLASSIFIER_WALLET_TIMEOUT_S)
-            except concurrent.futures.TimeoutError as exc:
-                raise TimeoutError(
-                    f"classifier wallet exceeded {CLASSIFIER_WALLET_TIMEOUT_S}s"
-                ) from exc
+                results.put((True, list(runner.run())))
+            except BaseException as exc:  # noqa: BLE001 — re-raised on the caller thread
+                results.put((False, exc))
+
+        thread = threading.Thread(target=collect, daemon=True,
+                                  name="monti-classifier-wallet")
+        thread.start()
+        try:
+            ok, value = results.get(timeout=CLASSIFIER_WALLET_TIMEOUT_S)
+        except queue.Empty as exc:
+            raise TimeoutError(
+                f"classifier wallet exceeded {CLASSIFIER_WALLET_TIMEOUT_S}s"
+            ) from exc
+        if not ok:
+            raise value
+        return value
 
     def _classifier_model_fn(self, excerpt: str):
         from .classifier import PROMPT, parse_verdict
@@ -256,6 +290,15 @@ class ProxyApp:
         """Same-tier wallets first, then higher rungs (re-checked live)."""
         return self.router.ladder_from(route.tier, route.candidate_index,
                                        self.available)
+
+    def _record_wallet_usage(self, provider_id: str, usage: dict) -> None:
+        """Feed a served request's burn into least-burned wallet ranking."""
+        usage = usage or {}
+        tokens = int(usage.get("total_tokens") or 0)
+        if not tokens:
+            tokens = (int(usage.get("prompt_tokens") or 0)
+                      + int(usage.get("completion_tokens") or 0))
+        self.gateway.record_usage(provider_id, tokens or None)
 
     def _note_failure(self, candidate, exc: Exception) -> tuple[bool, str | None]:
         """Common failure handling: returns (continue_ladder, skip_provider).
@@ -359,6 +402,7 @@ class ProxyApp:
         for c in chunks:
             if c.kind == "usage":
                 usage = c.usage
+        self._record_wallet_usage(candidate.provider, usage)
         finish = next((c.finish_reason for c in reversed(chunks) if c.kind == "finish"), "stop")
         record.update({"ok": True, "latency_ms": int((time.time() - started) * 1000),
                        "usage": usage})
@@ -516,8 +560,9 @@ class ProxyApp:
                            "latency_ms": int((time.time() - started) * 1000)})
             self.requests.append(record)
             raise
+        tier_name, candidate = used
+        self._record_wallet_usage(candidate.provider, usage)
         if attempts_log:
-            tier_name, candidate = used
             record.update({"tier": tier_name, "provider": candidate.provider,
                            "provider_model": candidate.model,
                            "attempts": attempts_log})
@@ -606,6 +651,12 @@ def make_handler(app: ProxyApp):
                 length = int(self.headers.get("Content-Length", "0"))
                 if length < 0:
                     raise ValueError("negative Content-Length")
+                if length > MAX_REQUEST_BYTES:
+                    self._send_json(413, {"error": {
+                        "message": f"request body too large ({length} bytes; "
+                                   f"max {MAX_REQUEST_BYTES})",
+                        "type": "request", "code": "payload_too_large"}})
+                    return
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             except Exception as exc:
                 self._send_json(400, {"error": {"message": f"invalid JSON: {exc}"}})

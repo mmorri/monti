@@ -8,12 +8,9 @@ import os
 import tempfile
 from pathlib import Path
 
+from .store import config_root as _config_root
+
 AUTOMATION_FILES = ("hooks.yaml", "mcp.json")
-
-
-def _config_root() -> Path:
-    override = os.environ.get("MODEL_ROUTER_CONFIG_DIR")
-    return Path(override) if override else (Path.home() / ".config" / "model-router")
 
 
 def automation_fingerprints(workspace: Path) -> dict[str, str]:

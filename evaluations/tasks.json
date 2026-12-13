@@ -101,6 +101,30 @@
     {"id": "hard-performance", "difficulty": "hard", "prompt": "Investigate this performance regression and optimize the algorithm without changing output."},
     {"id": "hard-event-sourcing", "difficulty": "hard", "prompt": "Architect an event-sourced session history with compaction and deterministic replay."},
     {"id": "hard-tenant-design", "difficulty": "hard", "prompt": "Design tenant isolation, quotas, and failover for this multi-region inference service."},
-    {"id": "hard-security-audit", "difficulty": "hard", "prompt": "Perform a security review of this OAuth callback flow and fix token leakage risks."}
+    {"id": "hard-security-audit", "difficulty": "hard", "prompt": "Perform a security review of this OAuth callback flow and fix token leakage risks."},
+
+    {"id": "trivial-misspelled-docstring", "difficulty": "trivial", "prompt": "Correct the misspelled function name in the docstring."},
+    {"id": "trivial-final-newline", "difficulty": "trivial", "prompt": "Add a final newline at the end of notes.txt."},
+    {"id": "trivial-stale-comment", "difficulty": "trivial", "prompt": "Update the stale comment above the login helper to match the code."},
+    {"id": "trivial-blank-line-imports", "difficulty": "trivial", "prompt": "Remove the blank line between the imports in main.py."},
+    {"id": "trivial-error-typo", "difficulty": "trivial", "prompt": "Fix a typo in the error message shown to users."},
+
+    {"id": "easy-queue-explain", "difficulty": "easy", "prompt": "Explain in two sentences what this queue class does."},
+    {"id": "easy-readme-stats", "difficulty": "easy", "prompt": "Add a short usage example to the README for the stats command."},
+    {"id": "easy-button-label", "difficulty": "easy", "prompt": "Change the button label from Save to Save changes in settings.py."},
+    {"id": "easy-greeting-cli", "difficulty": "easy", "prompt": "Print a friendly greeting when the CLI starts with no arguments."},
+    {"id": "easy-commit-summary", "difficulty": "easy", "prompt": "Summarize the last three commit messages in CHANGELOG.md."},
+
+    {"id": "medium-upload-500", "difficulty": "medium", "prompt": "The upload endpoint intermittently returns HTTP 500 under load; find and fix the cause."},
+    {"id": "medium-retry-backoff-call", "difficulty": "medium", "prompt": "Add retries with backoff around the flaky network call in sync.py."},
+    {"id": "medium-pagination-off-by-one", "difficulty": "medium", "prompt": "Fix the off-by-one error in the pagination cursor."},
+    {"id": "medium-cache-expiry", "difficulty": "medium", "prompt": "Make the cache expire entries after five minutes instead of keeping them forever."},
+    {"id": "medium-signup-validation", "difficulty": "medium", "prompt": "Add input validation to the signup endpoint so bad emails are rejected."},
+
+    {"id": "hard-redis-migration", "difficulty": "hard", "prompt": "Design a migration plan for moving sessions from in-memory storage to Redis."},
+    {"id": "hard-parser-plugins", "difficulty": "hard", "prompt": "Refactor the parser into a plugin architecture so third parties can add formats."},
+    {"id": "hard-timer-race", "difficulty": "hard", "prompt": "Fix the race condition between timer threads in the scheduler."},
+    {"id": "hard-token-audit", "difficulty": "hard", "prompt": "Audit this service for security weaknesses around token storage and session handling."},
+    {"id": "hard-distributed-cache", "difficulty": "hard", "prompt": "Redesign the distributed cache to tolerate node failures without losing writes."}
   ]
 }

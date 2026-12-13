@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from .checkpoints import CheckpointManager
 from .hooks import HookRunner
+from .instructions import load_skill_content
 from .http import request as http_request
 from .mcp import MCPManager
 from .permissions import PermissionEngine, format_rule, is_protected_config_path
@@ -29,7 +30,10 @@ MATCH_LIMIT = 200
 MAX_GREP_BYTES = 2 * 1024 * 1024
 _PROTECTED_DIRS = frozenset({".git", ".aws", ".codex", ".agents"})
 _SKIP_DIRS = frozenset({"node_modules", "__pycache__", "venv"})
-READ_ONLY_TOOLS = frozenset({"list_files", "read_file", "find_files", "grep_files"})
+READ_ONLY_TOOLS = frozenset({
+    "list_files", "read_file", "find_files", "grep_files",
+    "load_skill", "git_status", "git_diff",
+})
 MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_shell"})
 
 # Approval callback: returns True/False, or ("once"|"session"|"deny", optional widened target).
@@ -94,6 +98,19 @@ TOOLS = [
           "read_url permission for the host (asks by default).",
           {"url": {"type": "string", "description": "http:// or https:// URL"}},
           ["url"]),
+    _tool("load_skill", "Load an available Agent Skill's full instructions by exact name "
+          "(see the Available skills list in the system prompt). Call this when a "
+          "skill clearly matches the task; follow the loaded instructions.",
+          {"name": {"type": "string", "description": "Exact skill name"}},
+          ["name"]),
+    _tool("git_status", "Show git working-tree status (branch, staged/unstaged/untracked files). "
+          "Read-only.",
+          {}, []),
+    _tool("git_diff", "Show the git diff for unstaged changes (or staged with staged=true). "
+          "Optionally restrict to a workspace path. Read-only.",
+          {"staged": {"type": "boolean", "description": "Show staged diff instead of unstaged"},
+           "path": {"type": "string", "description": "Optional workspace-relative path filter"}},
+          []),
     _tool("ask_user", "Ask the user a clarifying question with optional discrete choices "
           "when genuinely blocked on a user decision.",
           {"question": {"type": "string", "description": "Concise question to display"},
@@ -285,6 +302,25 @@ class WorkspaceTools:
             if fnmatch.fnmatch(relative, collapsed):
                 return True
         return False
+
+    def _run_git(self, argv: list[str]) -> str:
+        """Fixed-argv git invocation in the workspace (never a shell string)."""
+        git = shutil.which("git")
+        if not git:
+            return "Error: git is not installed or not on PATH."
+        try:
+            proc = subprocess.run(
+                [git, *argv], cwd=str(self.root),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"Error: git failed: {exc}"
+        out = proc.stdout.decode("utf-8", "replace")
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip()
+            return f"Error: git exited {proc.returncode}: {err[:400]}"
+        return out
 
     def _run_host_shell(self, command: str) -> str:
         with tempfile.TemporaryFile() as output:
@@ -627,6 +663,35 @@ class WorkspaceTools:
                 result = self._run_shell(command.strip())
             elif name == "fetch_url":
                 result = self._fetch_url(args["url"])
+            elif name == "load_skill":
+                skill_name = args.get("name")
+                if not isinstance(skill_name, str) or not skill_name.strip():
+                    raise ValueError("load_skill requires a skill name")
+                result = load_skill_content(self.root, skill_name.strip())
+            elif name == "git_status":
+                result = self._run_git(["status", "--porcelain=v1", "--branch"]) or "(clean)"
+            elif name == "git_diff":
+                argv = ["diff"]
+                if args.get("staged"):
+                    argv.append("--staged")
+                argv.append("--stat")
+                stat_result = self._run_git(argv)
+                argv[-1] = "--"
+                raw_path = args.get("path")
+                if raw_path:
+                    target = self.path(str(raw_path))
+                    try:
+                        rel = target.relative_to(self.root).as_posix()
+                    except ValueError:
+                        rel = str(raw_path)
+                    argv.append(rel)
+                diff_result = self._run_git(argv)
+                if diff_result.startswith("Error:"):
+                    result = diff_result
+                elif stat_result.startswith("Error:"):
+                    result = stat_result
+                else:
+                    result = (stat_result + diff_result).strip() or "(no changes)"
             elif name == "ask_user":
                 question = str(args.get("question") or "").strip()
                 if not question:

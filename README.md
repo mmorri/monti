@@ -36,8 +36,14 @@ quick tasks (Textual TUI; `monti --plain` for the classic REPL).
   a clear `RELOGIN_REQUIRED:<provider>`.
 - **Terminal session UI**: interactive `monti` uses a Textual TUI — Grok-style
   color blocks for chat / tool output / clipboard paste, OpenCode-style right
-  column for mode, wallet, tiers, and recent tools. Use `monti --plain` (or
-  `NO_COLOR`) for the classic line REPL.
+  column for mode, wallet, subscription quota, tiers, and recent tools. Use
+  `monti --plain` (or `NO_COLOR`) for the classic line REPL.
+- **Shows subscription burn**: the right rail (and `GET /health` /
+  `monti models`) report per-wallet observed tokens/requests plus any
+  provider-reported rate-limit windows captured from response headers
+  (e.g. Anthropic 5h/7d utilization with reset countdowns). Within a tier the
+  least-burned wallet serves first — seeded from the recent request log, so
+  restarts don't re-drain the same subscription.
 
 ## Provider support
 
@@ -73,6 +79,7 @@ monti                 # interactive TUI session (/help; monti --plain for classi
 
 In chat/TUI:
 - **Pickers & autocomplete:** `/models`, `/effort`, `/wallet`, `/mode`, and `/sessions` open scrollable arrow-key pickers; `/` autocompletes commands (including custom `.monti/commands/*.md`) and `@` autocompletes workspace files.
+- **Skills:** cross-harness Agent Skills (`SKILL.md`) are discovered from `.monti/skills`, `.agents/skills`, `.claude/skills`, `~/.config/model-router/skills`, `~/.agents/skills`, and the other harness roots — `/skills` lists them, `/skill <name> <task>` loads one explicitly, the model loads matches on its own via `load_skill`, and `monti skills new/add/list/show/remove` manages installs. See [docs/SKILLS.md](docs/SKILLS.md).
 - **Multiline & control:** `Shift+Enter` / `Ctrl+J` inserts newlines, `↑`/`↓` walks prompt history, `Shift+Tab` (or `/plan`) toggles read-only Plan mode, and `Ctrl-C` cancels active streams and running shell commands.
 - **Long sessions & safety:** context meter on the right rail, automatic + `/compact` summarization, per-turn `/undo` file checkpoints, `0600` session persistence (`monti -c` / `monti --resume`), Anthropic prompt caching, hierarchical `AGENTS.md`/`CLAUDE.md` + `SKILL.md` discovery, `hooks.yaml` pre/post tool hooks, and stdlib MCP servers (`mcp.json` / `/mcp`).
 - Catalogs refresh automatically (6h TTL under `~/.config/model-router/catalogs.json`).
@@ -192,7 +199,7 @@ tier readiness.
 
 ## Routing evaluation
 
-`evaluations/tasks.json` contains 50 difficulty-labeled tasks, including eight
+`evaluations/tasks.json` contains 70 difficulty-labeled tasks, including eight
 coding tasks with shell verifiers. Offline scoring makes no provider calls:
 
 ```sh
@@ -227,6 +234,7 @@ then smoke-tests the installed wheel.
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — release history and upgrade notes.
+- [docs/SKILLS.md](docs/SKILLS.md) — Agent Skills discovery, adding, and invocation.
 - [SPEC.md](SPEC.md) — design spec, including the plan-key exception.
 - [docs/TRANSPORTS.md](docs/TRANSPORTS.md) — per-provider transport status
   and the Cursor decision record.
