@@ -365,7 +365,7 @@ def test_diff_rich_and_at_file_and_tui_harness(tmp_path: Path):
     # Headless TUI checks: @file popup, Shift+Tab plan mode, history, context rail.
     from textual.widgets import OptionList, Static
     from model_router.tui.app import MontiApp
-    from model_router.tui.widgets import Composer
+    from model_router.tui.widgets import Composer, TranscriptBlock
 
     cfg = RouterConfig()
     cfg.tiers = {
@@ -406,6 +406,18 @@ def test_diff_rich_and_at_file_and_tui_harness(tmp_path: Path):
             # Context meter rendered on rail.
             ctx_w = tui.query_one("#rail-context", Static)
             assert "/ " in str(ctx_w.render())
+
+            # Task rail starts empty, then follows update_tasks.
+            assert "none" in str(tui.query_one("#rail-tasks", Static).render())
+            agent.tools.execute("update_tasks", json.dumps({
+                "tasks": [{"id": "fix", "content": "Fix cooldown", "status": "in_progress"}],
+            }))
+            tui._sync_tasks_rail()
+            assert "Fix cooldown" in str(tui.query_one("#rail-tasks", Static).render())
+            tui._handle_slash("/tasks")
+            await pilot.pause()
+            shown = [block._text for block in tui.query(TranscriptBlock)]
+            assert any("[>] fix: Fix cooldown" in text for text in shown)
 
             # Quota section rendered on rail (stub gateway reports nothing yet).
             quota_w = tui.query_one("#rail-quota", Static)

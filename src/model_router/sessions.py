@@ -108,6 +108,7 @@ class SessionStore:
         plan_mode: bool = False,
         preferred_model_key: str | None = None,
         preferred_provider: str | None = None,
+        tasks: list | None = None,
     ) -> Path:
         _ensure_dir_0700(self.directory)
         now = time.time()
@@ -134,6 +135,7 @@ class SessionStore:
             "plan_mode": bool(plan_mode),
             "preferred_model_key": preferred_model_key,
             "preferred_provider": preferred_provider,
+            "tasks": [dict(task) for task in (tasks or []) if isinstance(task, dict)],
             "messages": messages,
         }
         fd, tmp = tempfile.mkstemp(

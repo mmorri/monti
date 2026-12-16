@@ -32,9 +32,13 @@ _PROTECTED_DIRS = frozenset({".git", ".aws", ".codex", ".agents"})
 _SKIP_DIRS = frozenset({"node_modules", "__pycache__", "venv"})
 READ_ONLY_TOOLS = frozenset({
     "list_files", "read_file", "find_files", "grep_files",
-    "load_skill", "git_status", "git_diff",
+    "load_skill", "git_status", "git_diff", "git_log", "git_show",
 })
 MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_shell"})
+MAX_TASKS = 20
+_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_TASK_STATUSES = frozenset({"pending", "in_progress", "completed", "cancelled"})
+_GIT_REV = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/^~-]{0,79}$")
 
 # Approval callback: returns True/False, or ("once"|"session"|"deny", optional widened target).
 ApproveFn = Callable[..., object]
@@ -111,6 +115,31 @@ TOOLS = [
           {"staged": {"type": "boolean", "description": "Show staged diff instead of unstaged"},
            "path": {"type": "string", "description": "Optional workspace-relative path filter"}},
           []),
+    _tool("git_log", "Show recent commits (hash, date, subject). Optionally limit the count "
+          "(default 20, max 50) or restrict to a workspace path. Read-only.",
+          {"limit": {"type": "integer", "description": "How many commits to show (1-50)"},
+           "path": {"type": "string", "description": "Optional workspace-relative path filter"}},
+          []),
+    _tool("git_show", "Show one commit: message, changed-file stat, and patch. "
+          "rev is HEAD, HEAD~N, a branch name, or a hex sha. Optionally restrict the "
+          "patch to a workspace path. Read-only.",
+          {"rev": {"type": "string", "description": "Commit-ish; defaults to HEAD"},
+           "path": {"type": "string", "description": "Optional workspace-relative path filter"}},
+          []),
+    _tool("update_tasks", "Replace or merge the session task list for multi-step work. "
+          "Keep at most one task in_progress, and mark items completed as you finish them. "
+          "Does not change files.",
+          {"tasks": {"type": "array", "description": "Task objects with id, content, and status",
+                     "items": {"type": "object", "properties": {
+                         "id": {"type": "string"},
+                         "content": {"type": "string"},
+                         "status": {"type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "cancelled"]},
+                     }}},
+           "merge": {"type": "boolean",
+                     "description": "Update matching ids and append new ones; "
+                                    "false replaces the whole list"}},
+          ["tasks"]),
     _tool("ask_user", "Ask the user a clarifying question with optional discrete choices "
           "when genuinely blocked on a user decision.",
           {"question": {"type": "string", "description": "Concise question to display"},
@@ -118,6 +147,71 @@ TOOLS = [
                        "description": "Optional short choices (2-5 items)"}},
           ["question"]),
 ]
+
+
+def normalize_task(item: object) -> dict:
+    """Validate one task object from the model or a saved session."""
+    if not isinstance(item, dict):
+        raise ValueError("each task must be an object with id, content, and status")
+    task_id = item.get("id")
+    content = item.get("content")
+    status = item.get("status", "pending")
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        raise ValueError("task id must be 1-32 letters, digits, '_' or '-'")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(f"task {task_id} needs nonempty content")
+    content = " ".join(content.split())
+    if len(content) > 160:
+        raise ValueError(f"task {task_id} content is longer than 160 characters")
+    if not isinstance(status, str) or status not in _TASK_STATUSES:
+        raise ValueError(
+            f"task {task_id} status must be pending, in_progress, completed, or cancelled")
+    return {"id": task_id, "content": content, "status": status}
+
+
+def tasks_from_saved(raw: object) -> list[dict]:
+    """Restore a saved task list, dropping invalid rows and extra in-progress items."""
+    if not isinstance(raw, list):
+        return []
+    tasks: list[dict] = []
+    seen: set[str] = set()
+    active = False
+    for item in raw:
+        try:
+            task = normalize_task(item)
+        except ValueError:
+            continue
+        if task["id"] in seen:
+            continue
+        if task["status"] == "in_progress":
+            if active:
+                task["status"] = "pending"
+            active = True
+        seen.add(task["id"])
+        tasks.append(task)
+        if len(tasks) >= MAX_TASKS:
+            break
+    return tasks
+
+
+def format_task_list(tasks: list[dict]) -> str:
+    """Plain checklist for tool results, /tasks, and the system prompt."""
+    if not tasks:
+        return "(no tasks)"
+    marks = {"pending": " ", "in_progress": ">", "completed": "x", "cancelled": "-"}
+    lines = [f"[{marks.get(task['status'], ' ')}] {task['id']}: {task['content']}"
+             for task in tasks]
+    open_n = sum(1 for task in tasks if task["status"] in ("pending", "in_progress"))
+    lines.append(f"{open_n} open, {len(tasks)} total")
+    return "\n".join(lines)
+
+
+def _git_rev(raw: object) -> str:
+    if (not isinstance(raw, str) or ".." in raw or not _GIT_REV.fullmatch(raw)):
+        raise ValueError(
+            "rev must name one commit, such as HEAD, HEAD~1, main, or a hex sha "
+            "(no leading dash, ranges, or ':' path syntax)")
+    return raw
 
 
 def _denied() -> str:
@@ -147,6 +241,7 @@ class WorkspaceTools:
         self.ask_user_fn = ask_user_fn
         self.cancel_event = cancel_event
         self.plan_mode = False
+        self.tasks: list[dict] = []
 
     def all_tool_schemas(self) -> list[dict]:
         """Built-in tools (filtered in Plan mode) plus discovered MCP tools."""
@@ -310,7 +405,7 @@ class WorkspaceTools:
             return "Error: git is not installed or not on PATH."
         try:
             proc = subprocess.run(
-                [git, *argv], cwd=str(self.root),
+                [git, "--no-pager", *argv], cwd=str(self.root),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
                 check=False,
             )
@@ -321,6 +416,70 @@ class WorkspaceTools:
             err = proc.stderr.decode("utf-8", "replace").strip()
             return f"Error: git exited {proc.returncode}: {err[:400]}"
         return out
+
+    def _git_relpath(self, raw: object) -> str:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("path must be a nonempty string")
+        target = self.path(raw)
+        try:
+            return target.relative_to(self.root).as_posix()
+        except ValueError:
+            raise ValueError("git path must stay inside the workspace") from None
+
+    def _git_log(self, args: dict) -> str:
+        limit = args.get("limit", 20)
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise ValueError("limit must be an integer") from None
+        if limit < 1 or limit > 50:
+            raise ValueError("limit must be between 1 and 50")
+        argv = ["log", f"-n{limit}", "--format=%h%x09%ad%x09%s", "--date=short"]
+        raw_path = args.get("path")
+        if raw_path:
+            argv.extend(["--", self._git_relpath(raw_path)])
+        result = self._run_git(argv)
+        if result.startswith("Error:"):
+            return result
+        return result.strip() or "(no commits)"
+
+    def _git_show(self, args: dict) -> str:
+        rev = _git_rev(args.get("rev") or "HEAD")
+        # --stat alone suppresses the patch on current git; --patch keeps both.
+        argv = ["show", "--stat", "--patch", "--format=medium", "--no-color", rev]
+        raw_path = args.get("path")
+        if raw_path:
+            argv.extend(["--", self._git_relpath(raw_path)])
+        result = self._run_git(argv)
+        if result.startswith("Error:"):
+            return result
+        return result.strip() or "(empty)"
+
+    def _update_tasks(self, args: dict) -> str:
+        raw = args.get("tasks")
+        if not isinstance(raw, list):
+            raise ValueError("tasks must be a list")
+        incoming = [normalize_task(item) for item in raw]
+        ids = [task["id"] for task in incoming]
+        if len(ids) != len(set(ids)):
+            raise ValueError("task ids must be unique")
+        if args.get("merge"):
+            by_id = {task["id"]: dict(task) for task in self.tasks}
+            order = [task["id"] for task in self.tasks]
+            for task in incoming:
+                if task["id"] not in by_id:
+                    order.append(task["id"])
+                by_id[task["id"]] = task
+            merged = [by_id[task_id] for task_id in order]
+        else:
+            merged = incoming
+        if len(merged) > MAX_TASKS:
+            raise ValueError(f"task list is limited to {MAX_TASKS} items")
+        active = [task["id"] for task in merged if task["status"] == "in_progress"]
+        if len(active) > 1:
+            raise ValueError("only one task may be in_progress")
+        self.tasks = merged
+        return format_task_list(self.tasks)
 
     def _run_host_shell(self, command: str) -> str:
         with tempfile.TemporaryFile() as output:
@@ -679,12 +838,7 @@ class WorkspaceTools:
                 argv[-1] = "--"
                 raw_path = args.get("path")
                 if raw_path:
-                    target = self.path(str(raw_path))
-                    try:
-                        rel = target.relative_to(self.root).as_posix()
-                    except ValueError:
-                        rel = str(raw_path)
-                    argv.append(rel)
+                    argv.append(self._git_relpath(raw_path))
                 diff_result = self._run_git(argv)
                 if diff_result.startswith("Error:"):
                     result = diff_result
@@ -692,6 +846,12 @@ class WorkspaceTools:
                     result = stat_result
                 else:
                     result = (stat_result + diff_result).strip() or "(no changes)"
+            elif name == "git_log":
+                result = self._git_log(args)
+            elif name == "git_show":
+                result = self._git_show(args)
+            elif name == "update_tasks":
+                result = self._update_tasks(args)
             elif name == "ask_user":
                 question = str(args.get("question") or "").strip()
                 if not question:
