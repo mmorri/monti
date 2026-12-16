@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Read-only `git_log` and `git_show` tools so the agent can inspect commit
+  history and a single patch without a shell approval. Revisions are a
+  commit-ish (`HEAD`, `HEAD~1`, a branch, or a sha); paths must stay inside
+  the workspace.
+- Session task list: `update_tasks` keeps at most one item in progress, `/tasks`
+  prints the checklist, the right rail shows what's still open, and the list
+  is saved and restored with the session.
+
 ## 0.4.0 — 2026-12-13
 
 ### Added

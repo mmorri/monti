@@ -18,7 +18,7 @@ from ..config import TIERS
 from ..errors import RouterError
 from ..http import HttpStatusError
 from ..proxy import ProxyApp
-from .blocks import format_diff_rich, format_quota_lines
+from .blocks import format_diff_rich, format_quota_lines, format_task_rail
 from .cat import CAT_SLEEP_AFTER_S, CatState
 from .theme import MONTI_CSS
 from .widgets import AssistantBlock, Composer, RightRail, Transcript, TranscriptBlock
@@ -406,6 +406,7 @@ class MontiApp(App):
         rail.set_cat("standing", 0)
         self._refresh_wallet_preview()
         self._sync_context_rail()
+        self._sync_tasks_rail()
         # Best-effort catalog refresh so /models sees live families.
         try:
             self.agent._ensure_catalogs()
@@ -418,6 +419,9 @@ class MontiApp(App):
             + self.agent.automation_status())
         self.set_interval(0.11, self._tick_cat)
         self.query_one(Composer).focus()
+
+    def _sync_tasks_rail(self) -> None:
+        self.query_one(RightRail).set_tasks(format_task_rail(self.agent.tools.tasks))
 
     def _sync_context_rail(self) -> None:
         _, _, label = self.agent.context_summary()
@@ -610,6 +614,8 @@ class MontiApp(App):
 
     def _tool_result(self, name: str, result: str) -> None:
         self.query_one(Transcript).add_tool(name, result)
+        if name == "update_tasks":
+            self._sync_tasks_rail()
 
     def _wallet_fail(self, tier: str, provider: str) -> None:
         self.query_one(Transcript).add_system(
@@ -856,6 +862,7 @@ class MontiApp(App):
                 "/sessions [id]    (resume saved sessions)\n"
                 "/skills           (list available Agent Skills)\n"
                 "/skill <name> [task]  (load a skill, then run the task)\n"
+                "/tasks            (show the session task list)\n"
                 "/mcp              (show connected MCP servers & tools)\n"
                 "/trust            (approve current workspace hooks & MCP config)\n"
                 "/permissions  /allow action(target)\n"
@@ -890,6 +897,7 @@ class MontiApp(App):
             self._recent_tools.clear()
             rail.set_tools([])
             self._sync_context_rail()
+            self._sync_tasks_rail()
             for child in list(transcript.children):
                 child.remove()
             transcript.add_system("Conversation cleared.")
@@ -925,6 +933,7 @@ class MontiApp(App):
                 rail.set_mode(self.agent.mode, plan_mode=self.agent.plan_mode)
                 self._refresh_wallet_preview()
                 self._sync_context_rail()
+                self._sync_tasks_rail()
                 transcript.add_system(note)
                 return
             self._open_sessions_picker()
@@ -935,6 +944,9 @@ class MontiApp(App):
             return
         if command == "/skills":
             transcript.add_system(self.agent.skills_summary())
+            return
+        if command == "/tasks":
+            transcript.add_system(self.agent.tasks_summary())
             return
         if command == "/skill":
             skill_name, _, rest = argument.partition(" ")
@@ -1160,6 +1172,7 @@ class MontiApp(App):
                         self.agent.mode, plan_mode=self.agent.plan_mode)
                     self._refresh_wallet_preview()
                     self._sync_context_rail()
+                    self._sync_tasks_rail()
                     transcript.add_system(note)
             self.query_one(Composer).focus()
 

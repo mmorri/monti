@@ -251,3 +251,119 @@ def test_git_tools(tmp_path: Path):
     assert "+two" in diff
     staged = tools.execute("git_diff", json.dumps({"staged": True}))
     assert "+two" not in staged
+
+    subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "second"], cwd=ws, env=env, check=True)
+    log = tools.execute("git_log", json.dumps({"limit": 1}))
+    assert "second" in log and "init" not in log
+    shown = tools.execute("git_show", json.dumps({"rev": "HEAD", "path": "a.txt"}))
+    assert "second" in shown and "+two" in shown
+    rejected = tools.execute("git_show", json.dumps({"rev": "--upload-pack=evil"}))
+    assert rejected.startswith("Error:")
+    assert "upload-pack" not in rejected
+    ranged = tools.execute("git_show", json.dumps({"rev": "HEAD~1..HEAD"}))
+    assert ranged.startswith("Error:")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    escaped = tools.execute("git_log", json.dumps({"path": str(outside)}))
+    assert escaped.startswith("Error:")
+    assert "SECRET" not in escaped
+    protected = tools.execute("git_show", json.dumps({"rev": "HEAD", "path": ".git/config"}))
+    assert "protected" in protected
+
+
+def test_update_tasks_merge_and_invariants(tmp_path: Path):
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    tools = WorkspaceTools(ws, lambda *a, **k: True)
+    tools.plan_mode = True
+    names = {t["function"]["name"] for t in tools.all_tool_schemas()}
+    assert "git_log" in names and "update_tasks" in names
+    assert "write_file" not in names
+
+    first = tools.execute("update_tasks", json.dumps({
+        "tasks": [
+            {"id": "log", "content": "Add git log", "status": "completed"},
+            {"id": "show", "content": "  Add   git show  ", "status": "pending"},
+        ],
+    }))
+    assert "[x] log: Add git log" in first
+    assert "[ ] show: Add git show" in first
+    assert tools.tasks[1]["content"] == "Add git show"
+
+    both = tools.execute("update_tasks", json.dumps({
+        "merge": True,
+        "tasks": [
+            {"id": "show", "content": "Add git show", "status": "in_progress"},
+            {"id": "rail", "content": "Show tasks on the rail", "status": "in_progress"},
+        ],
+    }))
+    assert both.startswith("Error:")
+    assert [t["status"] for t in tools.tasks] == ["completed", "pending"]
+
+    merged = tools.execute("update_tasks", json.dumps({
+        "merge": True,
+        "tasks": [
+            {"id": "show", "content": "Add git show", "status": "in_progress"},
+            {"id": "rail", "content": "Show tasks on the rail", "status": "pending"},
+        ],
+    }))
+    assert "[>] show: Add git show" in merged
+    assert "[ ] rail: Show tasks on the rail" in merged
+    assert merged.endswith("2 open, 3 total")
+
+    cleared = tools.execute("update_tasks", json.dumps({"tasks": []}))
+    assert cleared == "(no tasks)"
+    assert tools.tasks == []
+
+
+def test_tasks_resume_into_system_prompt(tmp_path: Path, isolated_home):
+    from model_router.agent import TerminalAgent
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    cfg = RouterConfig()
+    cfg.tiers = {
+        "everyday": [Tier("zai", "glm-5.3-flash")],
+        "moderate": [Tier("kimi", "kimi-for-coding")],
+        "high": [Tier("openai", "gpt-6-sol")],
+        "very_high": [Tier("anthropic", "claude-opus-5-5")],
+    }
+    gw = SimpleNamespace(
+        tier_status=lambda: {t: {"ok": True, "candidates": [
+            {"provider": c.provider, "model": c.model, "ok": True, "transport": "ok"}
+            for c in cands]} for t, cands in cfg.tiers.items()},
+        cooling=lambda _p: False,
+    )
+    store = SessionStore(tmp_path / "sessions")
+
+    def _agent() -> TerminalAgent:
+        app = SimpleNamespace(
+            config=cfg, gateway=gw,
+            router=Router(cfg, Classifier(model_fn=None, log_fn=lambda _r: None)),
+            requests=SimpleNamespace(append=lambda *_a, **_k: None),
+            available=lambda _p: True, store=SimpleNamespace(), catalogs={},
+            effort="medium")
+        return TerminalAgent(
+            app, ws, output=io.StringIO(), diagnostic=io.StringIO(), yes=True,
+            permissions=PermissionEngine(
+                PermissionConfig(preset="turbo"), workspace=ws, sandbox_available=False),
+            session_store=store)
+
+    agent = _agent()
+    agent.messages.append({"role": "user", "content": "track the work"})
+    agent.tools.execute("update_tasks", json.dumps({
+        "tasks": [{"id": "show", "content": "Add git show", "status": "in_progress"}],
+    }))
+    agent._save_session_best_effort()
+
+    resumed = _agent()
+    note = resumed.resume_session(agent.session)
+    assert note.startswith("Resumed session")
+    assert resumed.tools.tasks == [
+        {"id": "show", "content": "Add git show", "status": "in_progress"}]
+    assert "Current tasks:" in resumed.messages[0]["content"]
+    assert "Add git show" in resumed.messages[0]["content"]
+    resumed.clear()
+    assert resumed.tools.tasks == []
+    assert "Current tasks:" not in resumed.messages[0]["content"]

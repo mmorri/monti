@@ -7,6 +7,7 @@ from model_router.tui.blocks import (
     format_model,
     format_quota_lines,
     format_rate_window,
+    format_task_rail,
     format_wallet,
     short_model,
     tool_preview,
@@ -25,6 +26,16 @@ def test_tool_preview_truncates():
     assert len(preview) == 50
     assert preview.endswith("…")
     assert tool_preview("short") == "short"
+
+
+def test_format_task_rail_shows_open_items():
+    assert format_task_rail([]) == "none"
+    text = format_task_rail([
+        {"id": "a", "content": "Add git show", "status": "in_progress"},
+        {"id": "b", "content": "Write tests", "status": "pending"},
+        {"id": "c", "content": "Done already", "status": "completed"},
+    ])
+    assert text.splitlines() == ["[>] Add git show", "[ ] Write tests", "1 done"]
 
 
 def test_format_helpers():

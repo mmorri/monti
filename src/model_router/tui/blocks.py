@@ -265,6 +265,27 @@ def format_quota_lines(providers: list[str], current: str | None,
     return "\n".join(lines)
 
 
+def format_task_rail(tasks: list[dict]) -> str:
+    """Compact open-task lines for the right rail."""
+    if not tasks:
+        return "none"
+    lines: list[str] = []
+    for task in tasks:
+        if task.get("status") not in ("pending", "in_progress"):
+            continue
+        mark = ">" if task.get("status") == "in_progress" else " "
+        content = str(task.get("content") or "")
+        if len(content) > 42:
+            content = content[:41] + "…"
+        lines.append(f"[{mark}] {content}")
+        if len(lines) >= 8:
+            break
+    done = sum(1 for task in tasks if task.get("status") == "completed")
+    if done:
+        lines.append(f"{done} done")
+    return "\n".join(lines) or "none"
+
+
 def mark_current_wallet(summary_parts: list[str], current: str | None) -> str:
     """Kept for /status text; rail tiers no longer use comma lists."""
     if not summary_parts:
@@ -287,6 +308,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/sessions", "resume a saved session"),
     ("/skills", "list available Agent Skills"),
     ("/skill", "load a skill by name, then run a task"),
+    ("/tasks", "show the session task list"),
     ("/mcp", "show connected MCP servers & tools"),
     ("/trust", "approve this workspace's current hooks & MCP config"),
     ("/permissions", "show active sandbox & permission policy"),

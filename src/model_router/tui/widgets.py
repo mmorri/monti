@@ -103,6 +103,8 @@ class RightRail(Vertical):
         yield Static("medium", id="rail-effort", classes="rail-body")
         yield Label("context", classes="rail-label")
         yield Static("0 / 200k (0%)", id="rail-context", classes="rail-body")
+        yield Label("tasks", classes="rail-label")
+        yield Static("none", id="rail-tasks", classes="rail-body")
         yield Label("tools", classes="rail-label")
         yield Static("none yet", id="rail-tools", classes="rail-body")
 
@@ -129,6 +131,9 @@ class RightRail(Vertical):
 
     def set_context(self, label: str) -> None:
         self.query_one("#rail-context", Static).update(label or "0 / 200k (0%)")
+
+    def set_tasks(self, text: str) -> None:
+        self.query_one("#rail-tasks", Static).update(text or "none")
 
     def set_effort(self, effort: str, *, supported: bool = True) -> None:
         widget = self.query_one("#rail-effort", Static)
